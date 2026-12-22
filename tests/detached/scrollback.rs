@@ -95,24 +95,12 @@ fn until_mark(file: &File, needle: &str) -> (String, [u64; 4]) {
     panic!("missing {needle}");
 }
 
-#[test]
-#[ignore = "real application for paged_scrollback_tracks_the_real_snapshot"]
-fn producer() {
+fn produce(frames: &[&str]) {
     let name = std::env::var("RECONSOLE_TEST_NAME").unwrap();
     let ready = Event::new(&name, "ready");
     let advance = Event::new(&name, "advance");
     let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-    for s in [
-        concat!(
-            "\x1b[H\x1b[2J\x1b[48;2;0;0;0m   \x1b[0m\r\n",
-            "a\x1b[8mSECRET\x1b[0mb\r\n",
-            "\x1b[1;3;4:3;38;2;1;2;3;48;5;25;58:5:196mthree\x1b[0m\r\n",
-            "界\x1b[91;7;9mX\x1b[0m.\x1b[44m  \x1b[0m\r\n",
-            "five\r\nsix\r\nseven\r\neight\r\nnine"
-        ),
-        "\r\nten\r\neleven",
-        "\x1b[?1049h\x1b[Halternate\r\nalt\r\nalt\r\nalt\r\nalt\r\nDONE",
-    ] {
+    for s in frames {
         let text: Vec<_> = s.encode_utf16().collect();
         let mut n = 0;
         assert_ne!(
@@ -126,7 +114,22 @@ fn producer() {
 }
 
 #[test]
-fn paged_scrollback_tracks_the_real_snapshot() {
+#[ignore = "real application for paged_scrollback_tracks_the_real_snapshot"]
+fn producer() {
+    produce(&[
+        concat!(
+            "\x1b[H\x1b[2J\x1b[48;2;0;0;0m   \x1b[0m\r\n",
+            "a\x1b[8mSECRET\x1b[0mb\r\n",
+            "\x1b[1;3;4:3;38;2;1;2;3;48;5;25;58:5:196mthree\x1b[0m\r\n",
+            "界\x1b[91;7;9mX\x1b[0m.\x1b[44m  \x1b[0m\r\n",
+            "five\r\nsix\r\nseven\r\neight\r\nnine"
+        ),
+        "\r\nten\r\neleven",
+        "\x1b[?1049h\x1b[Halternate\r\nalt\r\nalt\r\nalt\r\nalt\r\nDONE",
+    ]);
+}
+
+fn launch(producer: &str, history: &str) -> (Session, Peer, Event, Event) {
     let s = Session {
         name: format!("paged-{:016x}", getrandom::u64().unwrap()),
         namespace: None,
@@ -136,14 +139,9 @@ fn paged_scrollback_tracks_the_real_snapshot() {
     let advance = Event::new(&s.name, "advance");
     let host = success(
         s.command("start")
-            .args(["--cols", "40", "--rows", "4", "--history", "256KiB", "--"])
+            .args(["--cols", "40", "--rows", "4", "--history", history, "--"])
             .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "--ignored",
-                "scrollback::producer",
-                "--nocapture",
-            ])
+            .args(["--exact", "--ignored", producer, "--nocapture"])
             .env("RECONSOLE_TEST_NAME", &s.name),
     );
     ready.wait();
@@ -152,6 +150,107 @@ fn paged_scrollback_tracks_the_real_snapshot() {
         path: format!(r"\\.\pipe\{}{}", ns.prefix(), s.name),
         pid: host["pid"].as_u64().unwrap() as u32,
     };
+    (s, peer, ready, advance)
+}
+
+#[test]
+#[ignore = "real application for activity_survives_detach"]
+fn activity_producer() {
+    produce(&[
+        "\x1b[H\x1b[2JBEFORE\x1b]9;4;1;37\x07",
+        concat!(
+            "\x1b]9;4;1;61\x07\x1b]9;4;1;61\x07",
+            "\x1b]9;4;4\x07\x1b]9;4;2;0\x07\x1b]9;4;0\x07",
+            "\x1b]9;4;2\x07\x1b]9;4;3\x07\x1b]133;D;0\x07"
+        ),
+        "\x1b]133;C\x07\x1b]133;D\x07",
+        "\x1b]133;D;23\x1b\\",
+        "\x1bc",
+    ]);
+}
+
+#[track_caller]
+fn next_activity(stream: &File, scrollback: bool) -> [u8; 4] {
+    for _ in 0..100 {
+        match u32::from_le_bytes(read(stream)) {
+            u32::MAX => return read(stream),
+            0 => {
+                assert!(scrollback, "unsolicited history boundary");
+                read::<32>(stream);
+            }
+            n => {
+                assert!(n < 65536);
+                fill(stream, &mut vec![0; n as usize]);
+            }
+        }
+    }
+    panic!("missing activity");
+}
+
+#[test]
+fn activity_survives_detach() {
+    for history in ["0", "256KiB"] {
+        let (_session, peer, ready, advance) = launch("scrollback::activity_producer", history);
+        let step = || {
+            advance.signal();
+            ready.wait();
+        };
+        let attach = |params, scrollback| {
+            let reply = peer.request("session.attach", params);
+            assert_eq!(reply["result"]["activity"], 1, "{reply}");
+            assert_eq!(reply["result"].get("scrollback").is_some(), scrollback);
+            let stream = peer.open("vt");
+            let n = u32::from_le_bytes(read(&stream));
+            assert!((1..65536).contains(&n));
+            let mut snapshot = vec![0; n as usize];
+            fill(&stream, &mut snapshot);
+            assert!(String::from_utf8(snapshot).unwrap().contains("BEFORE"));
+            stream
+        };
+        let detach = |stream| {
+            assert_eq!(peer.request("session.detach", json!({}))["result"], true);
+            drop(stream);
+        };
+
+        let scrollback = history != "0";
+        let stream = attach(json!({"activity":1, "scrollback":1}), scrollback);
+        assert_eq!(next_activity(&stream, scrollback), [1, 37, 1, 0]);
+        if scrollback {
+            assert_eq!(u32::from_le_bytes(read(&stream)), 0);
+            read::<32>(&stream);
+        }
+        step();
+        for (kind, value) in [(1, 61), (4, 61), (2, 61), (0, 0), (2, 100), (3, 0), (5, 0)] {
+            assert_eq!(next_activity(&stream, scrollback), [kind, value, 0, 0]);
+        }
+        detach(stream);
+
+        // No scrollback request, even on a history-enabled host.
+        let stream = attach(json!({"activity":1}), false);
+        assert_eq!(next_activity(&stream, false), [5, 0, 1, 0]);
+        step();
+        assert_eq!(next_activity(&stream, false), [0, 0, 0, 0]);
+        assert_eq!(next_activity(&stream, false), [7, 0, 0, 0]);
+        detach(stream);
+
+        step(); // The failed command completed while nobody was attached.
+        let stream = attach(json!({"activity":1}), false);
+        assert_eq!(next_activity(&stream, false), [6, 0, 1, 0]);
+        step(); // RIS
+        assert_eq!(next_activity(&stream, false), [0, 0, 0, 0]);
+        if !scrollback {
+            let info = peer.request("session.info", json!({}));
+            assert_eq!(info["result"]["history"]["budget_bytes"], 0);
+            assert_eq!(info["result"]["history"]["segments"], 0);
+            assert_eq!(info["result"]["history"]["stored_bytes"], 0);
+        }
+        advance.signal();
+    }
+}
+
+#[test]
+fn paged_scrollback_tracks_the_real_snapshot() {
+    let (_session, peer, ready, advance) = launch("scrollback::producer", "256KiB");
     let reply = peer.request("session.attach", json!({"scrollback":1}));
     let id = reply["result"]["scrollback"]["session_id"]
         .as_str()

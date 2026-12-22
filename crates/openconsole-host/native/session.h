@@ -24,6 +24,20 @@ namespace reconsole
     // instance, not the last parser that happened to consume a string.
     using Parser = Microsoft::Console::VirtualTerminal::StateMachine;
     inline bool (*atGround)(const Parser&) noexcept = nullptr;
+    // Wire values 0..4 match DispatchTypes::TaskbarState.
+    enum class Activity : uint8_t
+    {
+        Idle = 0,
+        Progress = 1,
+        Error = 2,
+        Indeterminate = 3,
+        Paused = 4,
+        Succeeded = 5,
+        Failed = 6,
+        Finished = 7,
+    };
+    void setActivity(Activity kind, uint8_t percent = 0) noexcept;
+    void commandStarted() noexcept;
     void commit() noexcept;
     void output(std::string_view bytes) noexcept;
     void finish() noexcept;

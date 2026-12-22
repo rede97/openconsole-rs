@@ -15,6 +15,7 @@ extern "C" bool rc_enqueue(const char* data, size_t size, bool snapshot) noexcep
 extern "C" void rc_drain() noexcept;
 extern "C" void rc_abort_stream() noexcept;
 extern "C" void rc_history_boundary() noexcept;
+extern "C" bool rc_activity(uint8_t kind, uint8_t percent, bool initial) noexcept;
 
 namespace
 {
@@ -45,6 +46,17 @@ namespace
     std::unique_ptr<Input> input;
     Phase phase = Phase::Detached;
 
+    // Host state, not connection state. Keep the last percentage through
+    // indeterminate progress for a subsequent pause/error without a value.
+    reconsole::Activity activity = reconsole::Activity::Idle;
+    uint8_t progress = 0;
+
+    bool publishActivity(bool initial) noexcept
+    {
+        const auto value = activity == reconsole::Activity::Indeterminate ? uint8_t{ 0 } : progress;
+        return rc_activity(static_cast<uint8_t>(activity), value, initial);
+    }
+
     // Called under the outermost console lock, never from inside the parser.
     // Queue the snapshot and enable forwarding in the same critical section.
     void publish(bool expired) noexcept
@@ -73,7 +85,10 @@ namespace
         try
         {
             const auto vt = reconsole_snapshot();
-            if (rc_enqueue(vt.data(), vt.size(), true))
+            // A preview is already the first snapshot. Its later resync must
+            // not turn a live completion into a second recovered indication.
+            if (rc_enqueue(vt.data(), vt.size(), true) &&
+                (phase == Phase::Preview || publishActivity(true)))
             {
                 phase = ground ? Phase::Live : Phase::Preview;
                 return;
@@ -85,6 +100,40 @@ namespace
             rc_abort_stream();
         }
         phase = Phase::Failed;
+    }
+}
+
+void reconsole::setActivity(Activity kind, uint8_t percent) noexcept
+{
+    if (kind == Activity::Indeterminate)
+    {
+        percent = progress;
+    }
+    else if ((kind == Activity::Error || kind == Activity::Paused) && !percent)
+    {
+        percent = progress ? progress : uint8_t{ 100 };
+    }
+    else if (kind == Activity::Idle)
+    {
+        percent = 0;
+    }
+    if (kind == activity && percent == progress)
+    {
+        return;
+    }
+    activity = kind;
+    progress = percent;
+    if ((phase == Phase::Live || phase == Phase::Preview) && !publishActivity(false))
+    {
+        phase = Phase::Failed;
+    }
+}
+
+void reconsole::commandStarted() noexcept
+{
+    if (activity >= Activity::Succeeded)
+    {
+        setActivity(Activity::Idle);
     }
 }
 

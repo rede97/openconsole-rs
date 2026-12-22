@@ -19,6 +19,8 @@ The host runs independently of the CLI and DLL. Access is local to the same Wind
 
 With history enabled, compatible [ConView](https://github.com/rede97/conview) clients can scroll back through output produced while detached. The host sends the current screen first; older main-screen rows are fetched on demand with their colors and text styles, without replaying old commands. Plain-text exports and raw VT clients need no style support.
 
+Applications can report progress (`OSC 9;4`) and shell command results (`OSC 133;C` / `D`). ConView restores the last reported state on reconnect even with history off. These are display hints, not proof that a process succeeded.
+
 ## ConPTY compatibility
 
 Keep `OpenConsole.exe` next to the bundled `conpty.dll` in your application's directory. Standard `--headless` sessions do not persist. Never replace Windows system files.

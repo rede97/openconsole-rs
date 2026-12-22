@@ -16,6 +16,12 @@ unsafe extern "C" {
     fn rc_terminate();
 }
 
+#[derive(Default)]
+struct Framing {
+    scrollback: bool,
+    activity: bool,
+}
+
 // There is exactly one data connection per process. Lock order: console ->
 // OUTPUT. Never call the host or do pipe I/O while holding this queue lock.
 #[derive(Default)]
@@ -24,9 +30,21 @@ struct Queue {
     live_bytes: usize,
     sending: bool,
     closed: bool,
-    framed: bool,
+    framing: Framing,
     pending: bool,
     last: Option<Boundary>,
+}
+
+impl Queue {
+    // VT, activity and history records share the same bounded live backlog.
+    fn charge_live(&mut self, cost: usize) -> bool {
+        if cost > (2 << 20) - self.live_bytes {
+            self.closed = true;
+            return false;
+        }
+        self.live_bytes += cost;
+        true
+    }
 }
 
 static OUTPUT: Mutex<Queue> = Mutex::new(Queue {
@@ -34,7 +52,10 @@ static OUTPUT: Mutex<Queue> = Mutex::new(Queue {
     live_bytes: 0,
     sending: false,
     closed: true,
-    framed: false,
+    framing: Framing {
+        scrollback: false,
+        activity: false,
+    },
     pending: false,
     last: None,
 });
@@ -43,33 +64,44 @@ static CHANGED: Condvar = Condvar::new();
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rc_enqueue(data: *const u8, len: usize, snapshot: bool) -> bool {
     let mut q = OUTPUT.lock().unwrap();
-    if q.closed {
-        return false;
+    if q.closed || len == 0 {
+        return !q.closed;
     }
     // A pathological client must not stall a shell or grow an unbounded log.
     // On overflow disconnect it: the next attach always gets a new snapshot.
     // The first live write may arrive before the writer has taken a large
     // snapshot. Its 2 MiB budget must not include that snapshot.
-    let remaining = if snapshot {
-        (16_usize << 20).saturating_sub(q.bytes.len())
+    let framed = q.framing.scrollback || q.framing.activity;
+    let cost = len.saturating_add(if framed { 4 } else { 0 });
+    if snapshot {
+        q.closed = cost > (16_usize << 20).saturating_sub(q.bytes.len());
     } else {
-        (2 << 20) - q.live_bytes
-    };
-    let cost = len.saturating_add(if q.framed { 4 } else { 0 });
-    if cost > remaining {
-        q.closed = true;
-    } else if len != 0 {
-        if !snapshot {
-            q.live_bytes += cost;
-        }
-        if q.framed {
+        q.charge_live(cost);
+    }
+    if !q.closed {
+        if framed {
             // Never inject markers into raw VT: an application can emit any escape sequence.
             q.bytes.extend_from_slice(&(len as u32).to_le_bytes());
-            q.pending = true;
+            q.pending = q.framing.scrollback;
         }
         // SAFETY: the native writer keeps the string alive for this call only.
         q.bytes
             .extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+    }
+    CHANGED.notify_one();
+    !q.closed
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rc_activity(kind: u8, percent: u8, initial: bool) -> bool {
+    let mut q = OUTPUT.lock().unwrap();
+    if !q.framing.activity || q.closed {
+        return !q.closed;
+    }
+    if q.charge_live(8) {
+        q.bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        q.bytes
+            .extend_from_slice(&[kind, percent, initial as u8, 0]);
     }
     CHANGED.notify_one();
     !q.closed
@@ -80,7 +112,7 @@ unsafe extern "C" fn rc_enqueue(data: *const u8, len: usize, snapshot: bool) -> 
 #[unsafe(no_mangle)]
 extern "C" fn rc_history_boundary() {
     let mut q = OUTPUT.lock().unwrap();
-    if !q.framed || q.closed {
+    if !q.framing.scrollback || q.closed {
         return;
     }
     let mark = history::boundary();
@@ -88,9 +120,7 @@ extern "C" fn rc_history_boundary() {
         return;
     }
     const BYTES: usize = 4 + 4 * 8;
-    if q.live_bytes + BYTES > 2 << 20 {
-        q.closed = true;
-    } else {
+    if q.charge_live(BYTES) {
         q.bytes.extend_from_slice(&0u32.to_le_bytes());
         for n in [
             mark.sequence,
@@ -100,7 +130,6 @@ extern "C" fn rc_history_boundary() {
         ] {
             q.bytes.extend_from_slice(&n.to_le_bytes());
         }
-        q.live_bytes += BYTES;
         q.pending = false;
         q.last = Some(mark);
     }
@@ -222,7 +251,7 @@ impl<'s> Connection<'s> {
         pid: u32,
         stream: Listener,
         size: Option<Grid>,
-        framed: bool,
+        framing: Framing,
     ) -> io::Result<Self> {
         let stream = Arc::new(stream);
         let reader = stream.clone();
@@ -243,7 +272,7 @@ impl<'s> Connection<'s> {
                 return;
             }
             *OUTPUT.lock().unwrap() = Queue {
-                framed,
+                framing,
                 ..Queue::default()
             };
             let _attachment = Attachment;
@@ -467,7 +496,7 @@ impl Write for ExportWriter<'_> {
 
 enum Action {
     None,
-    Attach(Listener, Option<Grid>, bool),
+    Attach(Listener, Option<Grid>, Framing),
     Export(Export),
     Terminate,
 }
@@ -500,7 +529,8 @@ fn handle(
             // Observe attachment and grid on the same side of the resize commit.
             let phase = active.as_ref().map(|c| c.seat.lock().unwrap());
             let (cols, rows) = size()?;
-            let mut negotiated = None;
+            let mut scrollback = None;
+            let mut activity = false;
             if req["method"] == "session.history" || req["method"] == "session.snapshot" {
                 action = Action::Export(Export::reserve(
                     session,
@@ -521,12 +551,22 @@ fn handle(
                         return Err(INVALID);
                     }
                     if history::enabled() {
-                        negotiated = Some(session_id()?);
+                        scrollback = Some(session_id()?);
                     }
+                }
+                if let Some(version) = params.get("activity") {
+                    if version.as_u64() != Some(1) {
+                        return Err(INVALID);
+                    }
+                    activity = true;
                 }
                 let stream =
                     Listener::new(session, "vt").map_err(|_| (-32000, "cannot reserve VT pipe"))?;
-                action = Action::Attach(stream, requested, negotiated.is_some());
+                let framing = Framing {
+                    scrollback: scrollback.is_some(),
+                    activity,
+                };
+                action = Action::Attach(stream, requested, framing);
             }
             let mut info = json!({
                 "name":session.name, "namespace":session.scope.name(), "owner":session.scope.owner(),
@@ -534,8 +574,11 @@ fn handle(
                 "cols":cols, "rows":rows, "attached":phase.as_deref() == Some(&Seat::Attached),
                 "history":history::info()
             });
-            if let Some(id) = negotiated {
+            if let Some(id) = scrollback {
                 info["scrollback"] = json!({"version":1, "session_id":id});
+            }
+            if activity {
+                info["activity"] = json!(1);
             }
             info
         }
@@ -602,8 +645,8 @@ fn serve_control<'s, 'env: 's>(
         }
         ctl.disconnect();
         match action {
-            Action::Attach(stream, size, framed) if sent => {
-                active = Connection::start(scope, session, pid, stream, size, framed).ok();
+            Action::Attach(stream, size, framing) if sent => {
+                active = Connection::start(scope, session, pid, stream, size, framing).ok();
             }
             Action::Export(export) if sent => {
                 // The named pipe permits only one outstanding transfer.

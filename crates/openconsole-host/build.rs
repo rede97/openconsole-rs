@@ -173,11 +173,51 @@ fn overlays(src: &Path, out: &Path) {
     );
     project(
         "host/outputStream.cpp",
-        &[(
-            "// ConPTY should not respond to requests.",
-            "return;",
-            "if (gci.IsInVtIoMode() && reconsole::forwarding())\n    {\n        ",
-        )],
+        &[
+            (
+                "// ConPTY should not respond to requests.",
+                "return;",
+                "if (gci.IsInVtIoMode() && reconsole::forwarding())\n    {\n        ",
+            ),
+            (
+                "void ConhostInternalGetSet::SetTaskbarProgress(const DispatchTypes::TaskbarState /*state*/, const size_t /*progress*/)",
+                "}",
+                r#"void ConhostInternalGetSet::SetTaskbarProgress(const DispatchTypes::TaskbarState state, const size_t progress)
+{
+    if (reconsole::persistent)
+    {
+        reconsole::setActivity(static_cast<reconsole::Activity>(state), static_cast<uint8_t>(progress));
+    }
+"#,
+            ),
+        ],
+    );
+    // WriteCharsVT parses before forwarding, even with a live writer. Use the
+    // same validated OSC parameters and exit status as the native terminal.
+    project(
+        "terminal/adapter/adaptDispatch.cpp",
+        &[
+            (
+                "// If in the alt buffer, switch back to main before doing anything else.",
+                "",
+                "if (reconsole::persistent) { reconsole::setActivity(reconsole::Activity::Idle); }\n    // If in the alt buffer, switch back to main before doing anything else.",
+            ),
+            (
+                "_pages.ActivePage().Buffer().StartOutput();",
+                "",
+                "if (reconsole::persistent) { reconsole::commandStarted(); }\n            _pages.ActivePage().Buffer().StartOutput();",
+            ),
+            (
+                "_pages.ActivePage().Buffer().EndCurrentCommand(error);",
+                "",
+                r#"if (reconsole::persistent)
+            {
+                using reconsole::Activity;
+                reconsole::setActivity(!error ? Activity::Finished : (*error ? Activity::Failed : Activity::Succeeded));
+            }
+            _pages.ActivePage().Buffer().EndCurrentCommand(error);"#,
+            ),
+        ],
     );
     project(
         "host/_stream.cpp",
@@ -250,7 +290,6 @@ fn overlays(src: &Path, out: &Path) {
         "host/getset.cpp",
         "host/screenInfo.cpp",
         "host/selection.cpp",
-        "terminal/adapter/adaptDispatch.cpp",
         "terminal/adapter/PageManager.cpp",
     ] {
         project(file, &[]);
