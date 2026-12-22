@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const TERMINAL_TAG: &str = "v1.25.2733.0";
+const TERMINAL_TAG: &str = include_str!("../../../terminal.version");
 
 fn run(command: &mut Command) -> Output {
     let description = format!("{command:?}");
@@ -49,16 +49,30 @@ fn ensure_terminal(root: &Path) -> PathBuf {
         ]));
     }
 
-    let tag = stdout(Command::new("git").arg("-C").arg(&terminal).args([
-        "describe",
-        "--tags",
-        "--exact-match",
-        "HEAD",
-    ]));
-    assert_eq!(
-        tag, TERMINAL_TAG,
-        "terminal must remain pinned to {TERMINAL_TAG}"
+    let tag = TERMINAL_TAG.trim();
+    let rev = |dir: &Path, spec: &str| {
+        stdout(
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["rev-parse", "--verify", spec]),
+        )
+    };
+    let pinned = rev(root, "HEAD:terminal");
+    let tagged = rev(&terminal, &format!("refs/tags/{tag}^{{commit}}"));
+    assert_eq!(tagged, pinned, "{tag} does not match the terminal gitlink");
+    assert_eq!(rev(&terminal, "HEAD"), pinned, "terminal must be at {tag}");
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("terminal.version").display()
     );
+    let git_dir = stdout(
+        Command::new("git")
+            .arg("-C")
+            .arg(&terminal)
+            .args(["rev-parse", "--absolute-git-dir"]),
+    );
+    println!("cargo:rerun-if-changed={git_dir}/HEAD");
     terminal
 }
 
@@ -127,10 +141,13 @@ fn ensure_sparse_headers(
     checkout.join("include")
 }
 
-fn ensure_headers(root: &Path, terminal: &Path) -> (PathBuf, PathBuf) {
+fn ensure_headers(root: &Path, terminal: &Path, platform: &str) -> (PathBuf, PathBuf) {
     // Already restored headers can be consumed as plain files. No vcpkg
     // executable or its PowerShell bootstrap is involved in the build.
-    let restored = terminal.join("obj/x64/vcpkg/x64-windows-static/include");
+    let restored = terminal.join(format!(
+        "obj/{platform}/vcpkg/{}-windows-static/include",
+        platform.to_ascii_lowercase()
+    ));
     let fmt = restored.join("fmt");
     let gsl = restored.join("gsl");
     if fmt.is_dir() && gsl.is_dir() {
@@ -237,7 +254,17 @@ fn write_if_changed(output: PathBuf, contents: &str) {
     fs::write(output, contents).unwrap();
 }
 
-fn vs_tool(pattern: &str) -> PathBuf {
+fn msbuild_path(platform: &str) -> PathBuf {
+    let component = if platform == "ARM64" {
+        "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+    } else {
+        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+    };
+    let pattern = if cfg!(target_arch = "aarch64") {
+        "MSBuild\\Current\\Bin\\MSBuild.exe"
+    } else {
+        "MSBuild\\Current\\Bin\\amd64\\MSBuild.exe"
+    };
     let program_files_x86 = env::var_os("ProgramFiles(x86)").expect("ProgramFiles(x86) is missing");
     let vswhere =
         PathBuf::from(program_files_x86).join("Microsoft Visual Studio/Installer/vswhere.exe");
@@ -246,7 +273,7 @@ fn vs_tool(pattern: &str) -> PathBuf {
         "-products",
         "*",
         "-requires",
-        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+        component,
         "-find",
         pattern,
     ]));
@@ -258,15 +285,16 @@ fn vs_tool(pattern: &str) -> PathBuf {
     )
 }
 
-fn msbuild(root: &Path, terminal: &Path, native: &Path) -> Command {
-    let (fmt_include, gsl_include) = ensure_headers(root, terminal);
-    let msbuild = vs_tool("MSBuild\\**\\Bin\\amd64\\MSBuild.exe");
+fn msbuild(root: &Path, terminal: &Path, native: &Path, platform: &str) -> Command {
+    let (fmt_include, gsl_include) = ensure_headers(root, terminal, platform);
+    let msbuild = msbuild_path(platform);
 
     let mut command = Command::new(msbuild);
     command
         .arg(native.join("host.vcxproj"))
         .args(["/m", "/nologo", "/v:minimal", "/p:Configuration=Release"])
-        .args(["/p:Platform=x64", "/p:VcpkgEnabled=false"]);
+        .arg("/p:VcpkgEnabled=false");
+    property(&mut command, "Platform", platform);
     property(&mut command, "SolutionDir", terminal.join(""));
     property(&mut command, "OpenConsoleDir", terminal.join(""));
     property(

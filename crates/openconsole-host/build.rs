@@ -260,7 +260,11 @@ fn overlays(src: &Path, out: &Path) {
 }
 
 fn main() {
-    assert_eq!(env::var("TARGET").unwrap(), "x86_64-pc-windows-msvc");
+    let platform = match env::var("TARGET").unwrap().as_str() {
+        "x86_64-pc-windows-msvc" => "x64",
+        "aarch64-pc-windows-msvc" => "ARM64",
+        other => panic!("unsupported Windows host target: {other}"),
+    };
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = package.parent().unwrap().parent().unwrap();
     let native = package.join("native");
@@ -278,7 +282,7 @@ fn main() {
     };
     generate_feature_header(&terminal, out.join("TilFeatureStaging.h"));
     overlays(&src, &out);
-    let mut build = msbuild(root, &terminal, &native);
+    let mut build = msbuild(root, &terminal, &native, platform);
     property(&mut build, "HostBuild", &out);
     property(&mut build, "WilInclude", wil_dir.join("include"));
     run(&mut build);

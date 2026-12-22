@@ -1,4 +1,4 @@
-// x64 Native Tools: cl /nologo /std:c++17 /EHsc /O2 tools\host-probe.cpp
+// Native x64 or ARM64 tools: cl /nologo /std:c++17 /EHsc /O2 tools\host-probe.cpp
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>

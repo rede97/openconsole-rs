@@ -1,0 +1,80 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch pinned Microsoft Terminal sources
+        run: |
+          tag=$(tr -d '\r\n' < terminal.version)
+          git clone --depth 1 --single-branch --branch "$tag" https://github.com/microsoft/terminal.git terminal
+          test "$(git -C terminal rev-parse HEAD)" = "$(git rev-parse HEAD:terminal)"
+      - name: Check and build
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update --force-non-host
+          rustc -vV | grep -Fx 'host: ${{ matrix.target }}'
+          cargo fmt --check
+          rustfmt --edition 2024 --check crates/openconsole-host/native/build_common.rs
+          cargo build --release --locked
+      - name: Test session state and reattachment
+        run: |
+          cargo test --release --locked --bin OpenConsole history::
+          cargo test --release --locked --test detached
+      - name: Verify signed Microsoft ConPTY, probe the host and package
+        run: bash tools/package.sh ${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ matrix.arch }}
+          path: target/dist/openconsole-rs-windows-${{ matrix.arch }}.zip*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-*
+          merge-multiple: true
+      - name: Publish the tested archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check openconsole-rs-windows-{x64,arm64}.zip.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "openconsole-rs $GITHUB_REF_NAME" --generate-notes \
+            --notes 'Choose the x64 or ARM64 ZIP. Each includes OpenConsole.exe, openconsole-cli.exe and the original Microsoft-signed conpty.dll. Only the DLL is signed by Microsoft.' \
+            openconsole-rs-windows-{x64,arm64}.zip{,.sha256}
