@@ -41,6 +41,7 @@ use windows_sys::Win32::System::Threading::{
 // GENERIC_WRITE would also grant FILE_CREATE_PIPE_INSTANCE.
 const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
 
+/// Whether a name is a valid local v1 namespace or session identifier.
 pub fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
@@ -52,6 +53,7 @@ pub const DEFAULT_NAMESPACE: &str = "default";
 pub const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 pub const HISTORY_CHUNK: usize = 32 * 1024;
 
+/// Parse a byte budget with an optional B, KiB or MiB suffix (up to 64 MiB).
 pub fn history_bytes(value: &str) -> io::Result<usize> {
     let (digits, unit) = value.split_at(value.bytes().take_while(u8::is_ascii_digit).count());
     let multiplier = match unit.to_ascii_lowercase().as_str() {
@@ -87,6 +89,7 @@ pub struct Namespace {
 }
 
 impl Namespace {
+    /// Resolve a namespace for the current Windows user and logon.
     pub fn current(name: &str) -> io::Result<Self> {
         if !valid_name(name) {
             return Err(io::Error::new(
@@ -131,6 +134,7 @@ impl Namespace {
         &self.prefix
     }
 
+    /// Validate a name and bind it to an optional capability. No I/O yet.
     pub fn session<'a>(
         &'a self,
         name: &'a str,
@@ -260,12 +264,15 @@ fn image(process: HANDLE) -> io::Result<PathBuf> {
     Ok(OsString::from_wide(&path[..len as usize]).into())
 }
 
+/// Read the server PID from the kernel for a connected local pipe.
 pub fn server_pid(file: &File) -> io::Result<u32> {
     let mut pid = 0;
     check(unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) })?;
     Ok(pid)
 }
 
+/// Open and authenticate `ctl`, `vt`, `snap` or `hist`. Use [`read`] and
+/// [`write_all`] on this handle, not synchronous file I/O.
 pub fn open_overlapped(
     session: Session<'_>,
     channel: &str,
@@ -371,6 +378,7 @@ fn overlapped(
     Ok(bytes as usize)
 }
 
+/// Read from an overlapped pipe. A timeout cancels and drains only this read.
 pub fn read(file: &File, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
     let len = buf.len().min(u32::MAX as usize) as u32;
     overlapped(
@@ -381,6 +389,7 @@ pub fn read(file: &File, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
     )
 }
 
+/// Write the complete buffer within the supplied timeout.
 pub fn write_all(file: &File, mut buf: &[u8], timeout_ms: u32) -> io::Result<()> {
     let start = (timeout_ms != INFINITE).then(Instant::now);
     let mut remaining = timeout_ms;
@@ -405,6 +414,7 @@ pub fn write_all(file: &File, mut buf: &[u8], timeout_ms: u32) -> io::Result<()>
     Ok(())
 }
 
+/// Host-side local pipe restricted to one authenticated peer at a time.
 pub struct Listener {
     file: File,
     name: CString,

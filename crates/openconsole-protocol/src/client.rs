@@ -6,6 +6,7 @@ use std::io::{self, ErrorKind, Write};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED};
 
+/// Default budget for one control request or export chunk.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn remaining(deadline: Instant) -> io::Result<u32> {
@@ -18,8 +19,8 @@ fn remaining(deadline: Instant) -> io::Result<u32> {
     Ok(ms as u32)
 }
 
-// The PID comes from the kernel, never just from a JSON response. In particular,
-// don't resize a replacement session if the original host disappeared.
+/// Send a single v1 request. Pass the PID from a verified earlier request
+/// to avoid operating on a replacement host with a reused session name.
 pub fn request(
     session: pipe::Session<'_>,
     method: &str,
@@ -102,6 +103,7 @@ pub fn request(
     Ok(result)
 }
 
+/// Send a single request to the named session using the default timeout.
 pub fn control(session: pipe::Session<'_>, method: &str, params: Value) -> io::Result<Value> {
     request(session, method, params, None, Instant::now() + TIMEOUT)
 }
@@ -131,7 +133,7 @@ pub fn history(
     if let Some(bytes) = limit {
         params["limit"] = json!(bytes);
     }
-    export(out, session, "session.history", "hist", params)
+    export(out, session, "session.history", "hist", params, None)
 }
 
 /// Read the active screen once, without attaching or requiring history.
@@ -148,17 +150,25 @@ pub fn snapshot(out: impl Write, session: pipe::Session<'_>, format: &str) -> io
         "session.snapshot",
         "snap",
         json!({"format": format}),
+        None,
     )
 }
 
-fn export(
+pub(crate) fn export(
     mut out: impl Write,
     session: pipe::Session<'_>,
     method: &str,
     channel: &str,
     params: Value,
+    expected_pid: Option<u32>,
 ) -> io::Result<()> {
-    let info = control(session, method, params)?;
+    let info = request(
+        session,
+        method,
+        params,
+        expected_pid,
+        Instant::now() + TIMEOUT,
+    )?;
     let pid = info["pid"].as_u64().expect("verified host PID") as u32;
     let file = pipe::open_overlapped(session, channel, Some(pid))?;
     let receive = |mut buf: &mut [u8]| -> io::Result<()> {
@@ -172,6 +182,11 @@ fn export(
         }
         Ok(())
     };
+    let mut remaining_bytes = if channel == "snap" {
+        16 << 20
+    } else {
+        usize::MAX
+    };
     let mut buf = [0; pipe::HISTORY_CHUNK + 3];
     let mut pending = 0;
     loop {
@@ -181,9 +196,10 @@ fn export(
         if n == 0 && pending == 0 {
             return out.flush();
         }
-        if n == 0 || n > pipe::HISTORY_CHUNK {
+        if n == 0 || n > pipe::HISTORY_CHUNK || n > remaining_bytes {
             return Err(ErrorKind::InvalidData.into());
         }
+        remaining_bytes -= n;
         receive(&mut buf[pending..pending + n])?;
         // Windows console stdout expects whole UTF-8 characters, whereas a
         // pipe chunk can end in the middle of a four-byte code point.

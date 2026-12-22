@@ -1,0 +1,7 @@
+[package]
+name = "openconsole-rs-core"
+version.workspace = true
+edition.workspace = true
+links = "openconsole_core"
+description = "Windows console host runtime backed by the Microsoft Console Host and ConDrv"
+publish = false

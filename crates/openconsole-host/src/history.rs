@@ -1,3 +1,4 @@
+use openconsole_rs_core::{Style, StyleRun};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
@@ -23,25 +24,7 @@ enum Kind {
     Line(bool),
 }
 
-// Matches HistoryRun in replay.cpp. Offsets refer to the sanitized UTF-8
-// text, not to JSON escapes, UTF-16 code units or terminal columns.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct StyleRun {
-    offset: u32,
-    style: Style,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Style {
-    flags: u32,
-    fg: i32,
-    bg: i32,
-    underline: i32,
-}
-
-const _: () = assert!(size_of::<StyleRun>() == 20 && MAX_SEGMENT <= 1 << 24);
+const _: () = assert!(MAX_SEGMENT <= 1 << 24);
 
 // A retained offset fits in 24 bits. The low byte indexes the segment's
 // palette, or introduces four literal words once the palette is full.
@@ -481,69 +464,35 @@ pub fn info() -> Value {
     })
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn rc_history_checkpoint() -> bool {
-    store().is_some_and(|s| s.checkpoint())
-}
+pub(crate) struct Recorder;
 
-#[unsafe(no_mangle)]
-extern "C" fn rc_history_gap() {
-    if let Some(mut history) = store() {
-        history.gap();
+impl openconsole_rs_core::History for Recorder {
+    fn checkpoint(&self) -> bool {
+        store().unwrap().checkpoint()
     }
-}
 
-#[unsafe(no_mangle)]
-extern "C" fn rc_history_resize(cols: i32, rows: i32) {
-    if let Some(mut history) = store() {
-        history.record(Kind::Resize(cols, rows), "");
+    fn gap(&self) {
+        store().unwrap().gap();
     }
-}
 
-unsafe fn capture(kind: Kind, data: *const u8, len: usize, runs: &[StyleRun]) {
-    if let Some(mut history) = store() {
-        let text = if len == 0 {
-            ""
+    fn resize(&self, cols: i32, rows: i32) {
+        store().unwrap().record(Kind::Resize(cols, rows), "");
+    }
+
+    fn line(&self, text: &str, wrapped: bool, runs: &[StyleRun]) {
+        store()
+            .unwrap()
+            .record_styled(Kind::Line(wrapped), text, runs);
+    }
+
+    fn frame(&self, text: &str, cols: i32, rows: i32, snapshot: bool) {
+        let kind = if snapshot {
+            Kind::Snapshot(cols, rows)
         } else {
-            // SAFETY: the native serializer lends valid UTF-8 for this call.
-            unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len)) }
+            Kind::Delta(cols, rows)
         };
-        history.record_styled(kind, text, runs);
+        store().unwrap().record(kind, text);
     }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rc_history_line(
-    data: *const u8,
-    len: usize,
-    wrapped: bool,
-    runs: *const StyleRun,
-    count: usize,
-) {
-    // SAFETY: capture_line lends its vector only for this call; data() can
-    // be null for the common case of an entirely default-style line.
-    let runs = if count == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(runs, count) }
-    };
-    unsafe { capture(Kind::Line(wrapped), data, len, runs) };
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rc_history_frame(
-    data: *const u8,
-    len: usize,
-    cols: i32,
-    rows: i32,
-    snapshot: bool,
-) {
-    let kind = if snapshot {
-        Kind::Snapshot(cols, rows)
-    } else {
-        Kind::Delta(cols, rows)
-    };
-    unsafe { capture(kind, data, len, &[]) };
 }
 
 #[derive(Default)]

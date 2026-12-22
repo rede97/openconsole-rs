@@ -1,7 +1,19 @@
 [package]
-name = "openconsole-protocol"
 version.workspace = true
 edition.workspace = true
+name = "openconsole-rs-protocol"
+description = "Windows named-pipe SDK for persistent openconsole-rs sessions, snapshots and VT streams"
+repository = "https://github.com/rede97/openconsole-rs"
+license = "MIT"
+readme = "README.md"
+keywords = ["windows", "terminal", "conpty", "openconsole", "ipc"]
+categories = ["os::windows-apis", "api-bindings"]
+include = ["src/**", "README.md", "Cargo.toml"]
+publish = ["crates-io"]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 
 [dependencies]
 getrandom.workspace = true

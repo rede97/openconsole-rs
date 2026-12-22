@@ -1,5 +1,6 @@
 [package]
-name = "openconsole-host"
+name = "openconsole-rs-host"
+publish = false
 version.workspace = true
 edition.workspace = true
 
@@ -9,7 +10,8 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
-openconsole-protocol.workspace = true
+openconsole-rs-core.workspace = true
+openconsole-rs-protocol.workspace = true
 serde_json.workspace = true
 
 [[test]]

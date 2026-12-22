@@ -5,7 +5,7 @@
 #include "session.h"
 #include <til/hash.h>
 
-// Matches StyleRun in history.rs. Use UTF-8 offsets rather than cell indices:
+// Matches StyleRun in events.rs. Use UTF-8 offsets rather than cell indices:
 // clients can have a different Unicode width table than the native buffer.
 struct HistoryRun
 {

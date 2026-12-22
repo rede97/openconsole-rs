@@ -1,20 +1,13 @@
 use crate::history::{self, Boundary};
-use openconsole_protocol::pipe::{self, Listener, Session};
+use openconsole_rs_core::{Attachment, Console, Output};
+use openconsole_rs_protocol::pipe::{self, Listener, Session};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
-unsafe extern "C" {
-    fn rc_size(cols: *mut i32, rows: *mut i32) -> i32;
-    fn rc_resize(cols: i32, rows: i32) -> i32;
-    fn rc_attach(cols: i32, rows: i32) -> i32;
-    fn rc_snapshot_timeout();
-    fn rc_input(data: *const u8, len: usize) -> i32;
-    fn rc_detach();
-    fn rc_terminate();
-}
+pub(crate) struct Sink;
 
 #[derive(Default)]
 struct Framing {
@@ -61,100 +54,96 @@ static OUTPUT: Mutex<Queue> = Mutex::new(Queue {
 });
 static CHANGED: Condvar = Condvar::new();
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rc_enqueue(data: *const u8, len: usize, snapshot: bool) -> bool {
-    let mut q = OUTPUT.lock().unwrap();
-    if q.closed || len == 0 {
-        return !q.closed;
-    }
-    // A pathological client must not stall a shell or grow an unbounded log.
-    // On overflow disconnect it: the next attach always gets a new snapshot.
-    // The first live write may arrive before the writer has taken a large
-    // snapshot. Its 2 MiB budget must not include that snapshot.
-    let framed = q.framing.scrollback || q.framing.activity;
-    let cost = len.saturating_add(if framed { 4 } else { 0 });
-    if snapshot {
-        q.closed = cost > (16_usize << 20).saturating_sub(q.bytes.len());
-    } else {
-        q.charge_live(cost);
-    }
-    if !q.closed {
-        if framed {
-            // Never inject markers into raw VT: an application can emit any escape sequence.
-            q.bytes.extend_from_slice(&(len as u32).to_le_bytes());
-            q.pending = q.framing.scrollback;
+impl Output for Sink {
+    fn enqueue(&self, data: &[u8], snapshot: bool) -> bool {
+        let len = data.len();
+        let mut q = OUTPUT.lock().unwrap();
+        if q.closed || len == 0 {
+            return !q.closed;
         }
-        // SAFETY: the native writer keeps the string alive for this call only.
-        q.bytes
-            .extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
-    }
-    CHANGED.notify_one();
-    !q.closed
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rc_activity(kind: u8, percent: u8, initial: bool) -> bool {
-    let mut q = OUTPUT.lock().unwrap();
-    if !q.framing.activity || q.closed {
-        return !q.closed;
-    }
-    if q.charge_live(8) {
-        q.bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-        q.bytes
-            .extend_from_slice(&[kind, percent, initial as u8, 0]);
-    }
-    CHANGED.notify_one();
-    !q.closed
-}
-
-// Called with LockConsole held after native capture, before the next writer.
-// The stream writer can split a record anywhere, but cannot reorder records.
-#[unsafe(no_mangle)]
-extern "C" fn rc_history_boundary() {
-    let mut q = OUTPUT.lock().unwrap();
-    if !q.framing.scrollback || q.closed {
-        return;
-    }
-    let mark = history::boundary();
-    if !q.pending && q.last == Some(mark) {
-        return;
-    }
-    const BYTES: usize = 4 + 4 * 8;
-    if q.charge_live(BYTES) {
-        q.bytes.extend_from_slice(&0u32.to_le_bytes());
-        for n in [
-            mark.sequence,
-            mark.generation,
-            mark.oldest_line_id,
-            mark.next_line_id,
-        ] {
-            q.bytes.extend_from_slice(&n.to_le_bytes());
+        // A pathological client must not stall a shell or grow an unbounded log.
+        // On overflow disconnect it: the next attach always gets a new snapshot.
+        // The first live write may arrive before the writer has taken a large
+        // snapshot. Its 2 MiB budget must not include that snapshot.
+        let framed = q.framing.scrollback || q.framing.activity;
+        let cost = len.saturating_add(if framed { 4 } else { 0 });
+        if snapshot {
+            q.closed = cost > (16_usize << 20).saturating_sub(q.bytes.len());
+        } else {
+            q.charge_live(cost);
         }
-        q.pending = false;
-        q.last = Some(mark);
+        if !q.closed {
+            if framed {
+                // Never inject markers into raw VT: an application can emit any escape sequence.
+                q.bytes.extend_from_slice(&(len as u32).to_le_bytes());
+                q.pending = q.framing.scrollback;
+            }
+            q.bytes.extend_from_slice(data);
+        }
+        CHANGED.notify_one();
+        !q.closed
     }
-    CHANGED.notify_one();
-}
 
-#[unsafe(no_mangle)]
-extern "C" fn rc_abort_stream() {
-    OUTPUT.lock().unwrap().closed = true;
-    CHANGED.notify_all();
-}
+    fn activity(&self, kind: u8, percent: u8, initial: bool) -> bool {
+        let mut q = OUTPUT.lock().unwrap();
+        if !q.framing.activity || q.closed {
+            return !q.closed;
+        }
+        if q.charge_live(8) {
+            q.bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+            q.bytes
+                .extend_from_slice(&[kind, percent, initial as u8, 0]);
+        }
+        CHANGED.notify_one();
+        !q.closed
+    }
 
-#[unsafe(no_mangle)]
-extern "C" fn rc_drain() {
-    // Final ConDrv teardown only. The writer does not require the console lock.
-    let mut q = OUTPUT.lock().unwrap();
-    CHANGED.notify_all();
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while !q.closed && (q.sending || !q.bytes.is_empty()) {
-        let (next, timeout) = CHANGED
-            .wait_timeout(q, deadline.saturating_duration_since(Instant::now()))
-            .unwrap();
-        q = next;
-        if timeout.timed_out() {
-            break;
+    // Called with LockConsole held after native capture, before the next writer.
+    // The stream writer can split a record anywhere, but cannot reorder records.
+    fn boundary(&self) {
+        let mut q = OUTPUT.lock().unwrap();
+        if !q.framing.scrollback || q.closed {
+            return;
+        }
+        let mark = history::boundary();
+        if !q.pending && q.last == Some(mark) {
+            return;
+        }
+        const BYTES: usize = 4 + 4 * 8;
+        if q.charge_live(BYTES) {
+            q.bytes.extend_from_slice(&0u32.to_le_bytes());
+            for n in [
+                mark.sequence,
+                mark.generation,
+                mark.oldest_line_id,
+                mark.next_line_id,
+            ] {
+                q.bytes.extend_from_slice(&n.to_le_bytes());
+            }
+            q.pending = false;
+            q.last = Some(mark);
+        }
+        CHANGED.notify_one();
+    }
+
+    fn abort(&self) {
+        OUTPUT.lock().unwrap().closed = true;
+        CHANGED.notify_all();
+    }
+
+    fn drain(&self) {
+        // Final ConDrv teardown only. The writer does not require the console lock.
+        let mut q = OUTPUT.lock().unwrap();
+        CHANGED.notify_all();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !q.closed && (q.sending || !q.bytes.is_empty()) {
+            let (next, timeout) = CHANGED
+                .wait_timeout(q, deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            q = next;
+            if timeout.timed_out() {
+                break;
+            }
         }
     }
 }
@@ -187,7 +176,7 @@ fn write_stream(stream: &Listener) {
     stream.disconnect();
 }
 
-fn read_stream(stream: &Listener, mut deadline: Option<Instant>) {
+fn read_stream(stream: &Listener, attachment: &Attachment<'_>, mut deadline: Option<Instant>) {
     // Only the reader ever calls back into the console. During final teardown
     // the host can hold LockConsole while waiting for the writer to drain.
     let mut buf = [0u8; 4096];
@@ -196,7 +185,7 @@ fn read_stream(stream: &Listener, mut deadline: Option<Instant>) {
             let remaining = end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 // Rechecked under LockConsole in case a frame just committed.
-                unsafe { rc_snapshot_timeout() };
+                attachment.snapshot_timeout();
                 deadline = None;
                 continue;
             }
@@ -207,8 +196,7 @@ fn read_stream(stream: &Listener, mut deadline: Option<Instant>) {
         match stream.read(&mut buf, timeout) {
             Ok(0) => break,
             Ok(n) => {
-                // SAFETY: rc_input consumes the borrowed bytes synchronously.
-                if unsafe { rc_input(buf.as_ptr(), n) } < 0 {
+                if attachment.input(&buf[..n]).is_err() {
                     break;
                 }
             }
@@ -232,11 +220,10 @@ struct Connection<'s> {
 }
 
 // Owned by the pump until both directions have stopped, including spawn errors.
-struct Attachment;
+struct ResetQueue;
 
-impl Drop for Attachment {
+impl Drop for ResetQueue {
     fn drop(&mut self) {
-        unsafe { rc_detach() };
         *OUTPUT.lock().unwrap() = Queue {
             closed: true,
             ..Queue::default()
@@ -247,6 +234,7 @@ impl Drop for Attachment {
 impl<'s> Connection<'s> {
     fn start<'env: 's>(
         scope: &'s thread::Scope<'s, 'env>,
+        console: &'static Console,
         session: Session<'s>,
         pid: u32,
         stream: Listener,
@@ -275,12 +263,12 @@ impl<'s> Connection<'s> {
                 framing,
                 ..Queue::default()
             };
-            let _attachment = Attachment;
-            let (cols, rows) = size.map_or((0, 0), |s| (s.cols, s.rows));
-            if unsafe { rc_attach(cols, rows) } < 0 {
+            // Drop the native seat before discarding its queue.
+            let _reset = ResetQueue;
+            let Ok(attachment) = console.attach(size.map(|s| (s.cols, s.rows))) else {
                 reader.disconnect();
                 return;
-            }
+            };
             *phase = Seat::Attached;
             drop(phase);
             // The kernel can defer the snapshot across a partial frame.
@@ -297,8 +285,8 @@ impl<'s> Connection<'s> {
                     reader.disconnect();
                     return;
                 };
-                read_stream(&reader, deadline);
-                rc_abort_stream();
+                read_stream(&reader, &attachment, deadline);
+                Sink.abort();
             });
         })?;
         Ok(Self { stream, seat, pump })
@@ -369,7 +357,7 @@ fn grid(params: &Value) -> Result<Grid, RpcError> {
 // scoped to one host lifetime; it does not replace pipe authentication.
 fn session_id() -> Result<&'static str, RpcError> {
     static ID: LazyLock<Option<String>> = LazyLock::new(|| {
-        let random = openconsole_protocol::generate_key().ok()?;
+        let random = openconsole_rs_protocol::generate_key().ok()?;
         let id = u128::from_le_bytes(random[..16].try_into().unwrap());
         Some(format!("{id:032x}"))
     });
@@ -389,8 +377,52 @@ enum Source {
     Snapshot,
 }
 
+// A reader can issue its next page as soon as it sees the zero-length
+// terminator, before the previous worker has closed the single pipe instance.
+// Synchronize that last handoff only, never the export or the console lock.
+struct Closing {
+    active: Mutex<bool>,
+    done: Condvar,
+}
+
+impl Closing {
+    const fn new() -> Self {
+        Self {
+            active: Mutex::new(false),
+            done: Condvar::new(),
+        }
+    }
+
+    fn reserve(&self, session: Session<'_>, channel: &str) -> Result<Listener, RpcError> {
+        let (active, _) = self
+            .done
+            .wait_timeout_while(
+                self.active.lock().unwrap(),
+                Duration::from_millis(100),
+                |active| *active,
+            )
+            .unwrap();
+        if *active {
+            return Err((-32004, "export busy"));
+        }
+        Listener::new(session, channel).map_err(|_| (-32004, "export busy"))
+    }
+
+    fn finish(&self, stream: Listener) -> io::Result<()> {
+        *self.active.lock().unwrap() = true;
+        let result = stream.write_all(&0u32.to_le_bytes(), 3000);
+        // CloseHandle lets the reader drain queued bytes. DisconnectNamedPipe
+        // would discard them, and waiting for EOF would delay the next page.
+        drop(stream);
+        *self.active.lock().unwrap() = false;
+        self.done.notify_one();
+        result
+    }
+}
+
 struct Export {
     stream: Listener,
+    closing: &'static Closing,
     source: Source,
     json: bool,
 }
@@ -448,15 +480,19 @@ impl Export {
         } else {
             ("hist", Source::History(limit))
         };
-        let stream = Listener::new(session, channel).map_err(|_| (-32004, "export busy"))?;
+        static HISTORY: Closing = Closing::new();
+        static SNAPSHOT: Closing = Closing::new();
+        let closing = if snapshot { &SNAPSHOT } else { &HISTORY };
+        let stream = closing.reserve(session, channel)?;
         Ok(Self {
             stream,
+            closing,
             source,
             json,
         })
     }
 
-    fn send(self, session: Session<'_>, pid: u32) -> io::Result<()> {
+    fn send(self, console: &Console, session: Session<'_>, pid: u32) -> io::Result<()> {
         self.stream.connect(session, Some(pid), 5000)?;
         let mut out = io::BufWriter::with_capacity(pipe::HISTORY_CHUNK, ExportWriter(&self.stream));
         match self.source {
@@ -467,13 +503,30 @@ impl Export {
                 before,
                 rows,
             } => history::write_page(&mut out, id, generation, before, rows)?,
-            Source::Snapshot => crate::snapshot::write(&mut out, self.json)?,
+            Source::Snapshot => {
+                let screen = console.snapshot()?;
+                if self.json {
+                    let (cols, rows) = screen.size();
+                    let (x, y, visible) = screen.cursor();
+                    let page = if screen.alternate() {
+                        "alternate"
+                    } else {
+                        "main"
+                    };
+                    write!(
+                        out,
+                        r#"{{"cols":{cols},"rows":{rows},"page":"{page}","cursor":{{"x":{x},"y":{y},"visible":{visible}}},"text":"#
+                    )?;
+                    serde_json::to_writer(&mut out, screen.text())?;
+                    out.write_all(b"}\n")?;
+                } else {
+                    out.write_all(screen.text().as_bytes())?;
+                }
+            }
         }
         out.flush()?;
-        // A clean end is explicit; an interrupted download is never success.
-        self.stream.write_all(&0u32.to_le_bytes(), 3000)?;
-        let _ = self.stream.read(&mut [0], CONTROL_MS);
-        Ok(())
+        drop(out);
+        self.closing.finish(self.stream)
     }
 }
 
@@ -502,6 +555,7 @@ enum Action {
 }
 
 fn handle(
+    console: &Console,
     session: Session<'_>,
     active: &mut Option<Connection>,
     req: &Value,
@@ -516,19 +570,12 @@ fn handle(
     if active.as_ref().is_some_and(|c| c.pump.is_finished()) {
         active.take().unwrap().stop();
     }
-    let size = || {
-        let (mut cols, mut rows) = (0, 0);
-        if unsafe { rc_size(&mut cols, &mut rows) } < 0 {
-            return Err(NOT_READY);
-        }
-        Ok((cols, rows))
-    };
     let mut action = Action::None;
     let result = match req["method"].as_str().unwrap() {
         "session.info" | "session.attach" | "session.history" | "session.snapshot" => {
             // Observe attachment and grid on the same side of the resize commit.
             let phase = active.as_ref().map(|c| c.seat.lock().unwrap());
-            let (cols, rows) = size()?;
+            let (cols, rows) = console.size().map_err(|_| NOT_READY)?;
             let mut scrollback = None;
             let mut activity = false;
             if req["method"] == "session.history" || req["method"] == "session.snapshot" {
@@ -587,7 +634,7 @@ fn handle(
             if active.as_ref().is_some_and(|c| !c.attached()) {
                 return Err((-32001, "attach in progress"));
             }
-            if unsafe { rc_resize(size.cols, size.rows) } < 0 {
+            if console.resize(size.cols, size.rows).is_err() {
                 return Err((-32003, "resize failed"));
             }
             Value::Bool(true)
@@ -607,12 +654,13 @@ fn handle(
     Ok((result, action))
 }
 
-pub fn serve(session: Session<'_>, ctl: Listener) -> ! {
-    thread::scope(|scope| serve_control(scope, session, ctl))
+pub fn serve(console: &'static Console, session: Session<'_>, ctl: Listener) -> ! {
+    thread::scope(|scope| serve_control(scope, console, session, ctl))
 }
 
 fn serve_control<'s, 'env: 's>(
     scope: &'s thread::Scope<'s, 'env>,
+    console: &'static Console,
     session: Session<'s>,
     ctl: Listener,
 ) -> ! {
@@ -626,7 +674,7 @@ fn serve_control<'s, 'env: 's>(
             if req["id"].is_number() {
                 id = req["id"].clone();
             }
-            handle(session, &mut active, &req)
+            handle(console, session, &mut active, &req)
         });
         let (reply, action) = match response {
             Ok((result, action)) => (json!({"jsonrpc":"2.0","id":id,"result":result}), action),
@@ -646,16 +694,17 @@ fn serve_control<'s, 'env: 's>(
         ctl.disconnect();
         match action {
             Action::Attach(stream, size, framing) if sent => {
-                active = Connection::start(scope, session, pid, stream, size, framing).ok();
+                active =
+                    Connection::start(scope, console, session, pid, stream, size, framing).ok();
             }
             Action::Export(export) if sent => {
                 // The named pipe permits only one outstanding transfer.
                 // On failure the reader sees EOF without the final marker.
                 let _ = thread::Builder::new().spawn_scoped(scope, move || {
-                    let _ = export.send(session, pid);
+                    let _ = export.send(console, session, pid);
                 });
             }
-            Action::Terminate => unsafe { rc_terminate() },
+            Action::Terminate => console.terminate(),
             _ => {}
         }
     }

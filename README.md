@@ -25,6 +25,21 @@ Applications can report progress (`OSC 9;4`) and shell command results (`OSC 133
 
 Keep `OpenConsole.exe` next to the bundled `conpty.dll` in your application's directory. Standard `--headless` sessions do not persist. Never replace Windows system files.
 
+## Rust crates
+
+- `openconsole-rs-protocol`: [Windows client SDK](crates/openconsole-protocol/README.md). No Terminal checkout or native host build.
+- `openconsole-rs-core`: process-wide ConDrv runtime and [capture example](crates/openconsole-core/examples/capture.rs). No IPC or protocol dependency.
+- `openconsole-rs-host`: `OpenConsole.exe`, including local IPC, authentication and bounded history.
+- `openconsole-rs-cli`: `openconsole-cli.exe` and the stress probe.
+
+For a custom host, use the Core crate from this checkout with the static MSVC runtime. The example runs a real shell and reads its active screen without a pipe or VT parser:
+
+```cmd
+cargo run --release -p openconsole-rs-core --example capture -- --capture -- cmd.exe /d /q
+```
+
+Core supports one console per process. Output callbacks run under the console lock: enqueue work and render later. The current screen API exposes text and cursor state, not a GUI renderer.
+
 ## Build
 
 Install Git, stable Rust (MSVC), Visual Studio C++ tools for x64 or ARM64, and Windows SDK 10.0.26100.0. Run `cargo build --release --locked` from a Git clone. The build checks the [pinned tag](terminal.version) against the `terminal` submodule commit.

@@ -3,7 +3,7 @@
 #[path = "../crates/openconsole-cli/src/launch.rs"]
 mod launch;
 
-use openconsole_protocol::{client, generate_key, pipe};
+use openconsole_rs_protocol::{client, generate_key, pipe};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fmt::Write as _;

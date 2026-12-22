@@ -261,27 +261,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "openconsole-cli"
+name = "openconsole-rs-cli"
 version = "0.1.0"
 dependencies = [
- "openconsole-protocol",
+ "openconsole-rs-protocol",
  "serde_json",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "openconsole-host"
+name = "openconsole-rs-core"
+version = "0.1.0"
+
+[[package]]
+name = "openconsole-rs-host"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "getrandom",
- "openconsole-protocol",
+ "openconsole-rs-core",
+ "openconsole-rs-protocol",
  "serde_json",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "openconsole-protocol"
+name = "openconsole-rs-protocol"
 version = "0.1.0"
 dependencies = [
  "getrandom",

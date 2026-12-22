@@ -1,5 +1,5 @@
 use super::*;
-use openconsole_protocol::pipe;
+use openconsole_rs_protocol::pipe;
 use std::os::windows::fs::OpenOptionsExt;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,

@@ -58,10 +58,10 @@ flowchart LR
 
 ### 代码边界
 
-- `crates/openconsole-host` 生成 `OpenConsole.exe`。`src/main.rs` 与 `native/host_entry.cpp` 管理启动、主线程与 C ABI；`src/session.rs` 负责连接、输出队列和管道读写，`src/history.rs` 保存分段历史。`native/session.cpp` 和 `native/replay.cpp` 处理安全点、快照、输入解析和 resize。
-- 宿主的 `build.rs` 在 Cargo 输出目录中生成上游源码的裁剪副本，不修改 `terminal/`。`native/host.vcxproj` 编译静态库，不编入桌面绘制引擎和渲染线程，保留不可见的 `GetConsoleWindow()` 兼容窗口。
-- `crates/openconsole-protocol` 是宿主和客户端共同依赖的 Rust 库，独立于宿主构建。`pipe.rs`、`auth.rs`、`credential.rs` 和 `handoff.rs` 负责管道身份、认证、凭据与启动密钥交接。`client.rs` 实现控制请求、VT 接入和历史导出，原生客户端可以直接使用。
-- `crates/openconsole-cli` 生成可选的 `openconsole-cli.exe`。`src/main.rs` 处理命令行、前台控制台模式和交互转发，`src/launch.rs` 负责启动宿主并限制句柄继承。它不持有后台屏幕。
+- `openconsole-rs-core` 是单进程、单会话的 Rust 库。其 `build.rs` 在输出目录生成上游裁剪副本，`native/host.vcxproj` 编译原生静态库。它封装 ConDrv、TextBuffer、FFI、快照与输入，不依赖 Protocol、JSON 或命名管道。无需通过 RPC 就能读当前页。回调在原生线程上执行，可能持锁，必须迅速返回，不能调用控制台、等待前端或执行绘制。
+- `openconsole-rs-host` 生成 `OpenConsole.exe`。命令行、凭据、会话接入、事件分帧、慢连接隔离和有界历史属于宿主策略。它在调用 Core 前预留管道，以 `Output` 和可选的 `History` 接口接收事件，独立处理连接和序列化。二进制资源、清单和延迟加载由宿主构建脚本选择。
+- `openconsole-rs-protocol` 是 Windows 本机 SDK，不链接 Core。`Client` 提供常用操作，`client`、`pipe`、`credential` 和 `handoff` 提供底层控制、数据流和密钥接口。
+- `openconsole-rs-cli` 生成可选的 `openconsole-cli.exe`，负责命令行交互和启动宿主，不持有后台屏幕。
 ## 3. 身份、命名空间和凭据
 
 **Owner、Session、Connection 是三个不同的生命周期。** Owner 是操作系统身份，Session 是一个活着的宿主，Connection 是临时交互关系。PID 只用来核对当前进程，不是持久身份。

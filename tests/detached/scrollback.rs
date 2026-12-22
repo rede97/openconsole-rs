@@ -1,5 +1,5 @@
 use super::*;
-use openconsole_protocol::pipe;
+use openconsole_rs_protocol::pipe;
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
@@ -309,5 +309,11 @@ fn paged_scrollback_tracks_the_real_snapshot() {
             .unwrap()
             .is_empty()
     );
+    // A completed request must not leave the next viewer racing a stale
+    // history listener when navigating back and forth across the same seam.
+    for _ in 0..16 {
+        assert_eq!(peer.page(id, generation, end)["lines"][0]["text"], "three");
+        assert_eq!(peer.page(id, generation, new[3])["lines"][1]["text"], "six");
+    }
     advance.signal();
 }

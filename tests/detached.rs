@@ -28,7 +28,7 @@ fn cli() -> Command {
     static BUILD: std::sync::Once = std::sync::Once::new();
     BUILD.call_once(|| {
         let mut cargo = Command::new(env!("CARGO"));
-        cargo.args(["build", "--quiet", "-p", "openconsole-cli"]);
+        cargo.args(["build", "--quiet", "-p", "openconsole-rs-cli"]);
         if !cfg!(debug_assertions) {
             cargo.arg("--release");
         }

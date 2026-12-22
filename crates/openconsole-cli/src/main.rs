@@ -1,6 +1,6 @@
 mod launch;
 
-use openconsole_protocol::{
+use openconsole_rs_protocol::{
     Secret,
     client::{self, TIMEOUT, control, request},
     credential, generate_key, pipe,
