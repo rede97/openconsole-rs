@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -29,36 +29,141 @@ enum Kind {
 #[derive(Clone, Copy)]
 struct StyleRun {
     offset: u32,
+    style: Style,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Style {
     flags: u32,
     fg: i32,
     bg: i32,
     underline: i32,
 }
 
+const _: () = assert!(size_of::<StyleRun>() == 20 && MAX_SEGMENT <= 1 << 24);
+
+// A retained offset fits in 24 bits. The low byte indexes the segment's
+// palette, or introduces four literal words once the palette is full.
+const LITERAL: u8 = 255;
+type Palette = Option<Arc<Vec<Style>>>;
+
+// Only the writer needs a reverse lookup. New entries stay private until
+// the frame commits; readers pin only the immutable palette and their groups.
+#[derive(Default)]
+struct StyleEncoder {
+    entries: Vec<Style>,
+    ids: HashMap<Style, u8>,
+    words: Vec<u32>,
+}
+
+impl StyleEncoder {
+    fn reset(&mut self) {
+        self.entries.clear();
+        self.ids.clear();
+    }
+
+    fn intern(&mut self, style: Style) -> u8 {
+        // Typical logs reuse only a handful of colors. Scan that small
+        // contiguous palette before paying for a hash table on every run.
+        const LINEAR: usize = 16;
+        if self.entries.len() < LINEAR {
+            if let Some(i) = self.entries.iter().position(|s| *s == style) {
+                return i as u8;
+            }
+            let id = self.entries.len() as u8;
+            self.entries.push(style);
+            if self.entries.len() == LINEAR {
+                self.ids
+                    .extend(self.entries.iter().enumerate().map(|(i, &s)| (s, i as u8)));
+            }
+            return id;
+        }
+        if self.entries.len() == LITERAL as usize {
+            return self.ids.get(&style).copied().unwrap_or(LITERAL);
+        }
+        *self.ids.entry(style).or_insert_with(|| {
+            let id = self.entries.len() as u8;
+            self.entries.push(style);
+            id
+        })
+    }
+
+    fn encode(&mut self, runs: &[StyleRun]) -> usize {
+        self.words.clear();
+        let before = self.entries.len();
+        for &StyleRun { offset, style } in runs {
+            let id = self.intern(style);
+            self.words.push((offset << 8) | u32::from(id));
+            if id == LITERAL {
+                self.words.extend([
+                    style.flags,
+                    style.fg as u32,
+                    style.bg as u32,
+                    style.underline as u32,
+                ]);
+            }
+        }
+        let mut bytes = self.words.len() * size_of::<u32>()
+            + (self.entries.len() - before) * size_of::<Style>();
+        if before == 0 && !self.entries.is_empty() {
+            bytes += ARC_COUNTERS + size_of::<Vec<Style>>();
+        }
+        bytes
+    }
+
+    fn publish(&mut self, palette: &mut Palette) {
+        let published = palette.as_ref().map_or(0, |p| p.len());
+        if published < self.entries.len() {
+            Arc::make_mut(palette.get_or_insert_with(Arc::default))
+                .extend_from_slice(&self.entries[published..]);
+        }
+    }
+}
+
 struct Event {
     kind: Kind,
     data: Box<str>,
-    runs: Box<[StyleRun]>,
+    runs: Box<[u32]>,
+    run_count: u32,
 }
 
 impl Event {
+    // Page limits apply to expanded runs, not their compressed representation.
     fn payload_size(&self) -> usize {
-        self.data.len() + size_of_val(&*self.runs)
+        self.data.len() + self.run_count as usize * size_of::<StyleRun>()
     }
 
-    fn write_runs(&self, out: &mut impl Write) -> io::Result<()> {
+    fn write_runs(&self, out: &mut impl Write, palette: &Palette) -> io::Result<()> {
         if self.runs.is_empty() {
             return Ok(());
         }
         out.write_all(br#","runs":["#)?;
-        for (i, run) in self.runs.iter().enumerate() {
+        let mut words = self.runs.iter().copied();
+        for i in 0..self.run_count {
             if i != 0 {
                 out.write_all(b",")?;
             }
+            let word = words.next().unwrap();
+            let id = word as u8;
+            let style = if id == LITERAL {
+                Style {
+                    flags: words.next().unwrap(),
+                    fg: words.next().unwrap() as i32,
+                    bg: words.next().unwrap() as i32,
+                    underline: words.next().unwrap() as i32,
+                }
+            } else {
+                palette.as_ref().unwrap()[id as usize]
+            };
             write!(
                 out,
                 "[{},{},{},{},{}]",
-                run.offset, run.flags, run.fg, run.bg, run.underline
+                word >> 8,
+                style.flags,
+                style.fg,
+                style.bg,
+                style.underline
             )?;
         }
         out.write_all(b"]")
@@ -74,6 +179,7 @@ struct Segment {
     generation: u64,
     bytes: usize,
     groups: Vec<Group>,
+    palette: Palette,
 }
 
 // Both offsets fit in u32 because the entire segment is at most MAX_SEGMENT.
@@ -112,6 +218,7 @@ struct Store {
     generation_start: u64,
     next_line_id: u64,
     pending: Vec<Event>,
+    styles: StyleEncoder,
     need_snapshot: bool,
     delta_bytes: usize,
 }
@@ -128,6 +235,7 @@ impl Store {
             generation_start: 0,
             next_line_id: 0,
             pending: Vec::new(),
+            styles: StyleEncoder::default(),
             need_snapshot: true,
             delta_bytes: 0,
         }
@@ -140,6 +248,7 @@ impl Store {
 
     fn gap(&mut self) {
         self.pending = Vec::new();
+        self.styles.reset();
         self.stats.pending_bytes = 0;
         self.stats.gaps += 1;
         self.generation_start = self.next_line_id;
@@ -169,7 +278,7 @@ impl Store {
         } else {
             self.segments.back().unwrap().segment.bytes
         };
-        let mut cost = size_of::<Event>() + data.len() + size_of_val(runs);
+        let mut cost = size_of::<Event>() + data.len();
         if matches!(kind, Kind::Line(_)) {
             cost += size_of::<LineIndex>();
         }
@@ -178,7 +287,9 @@ impl Store {
         }
         if snapshot {
             cost += SEGMENT_COST;
+            self.styles.reset();
         }
+        cost += self.styles.encode(runs);
         if cost > MAX_SEGMENT - base - self.stats.pending_bytes {
             self.gap();
             return;
@@ -187,7 +298,8 @@ impl Store {
         let event = Event {
             kind,
             data: data.into(),
-            runs: runs.into(),
+            runs: self.styles.words.as_slice().into(),
+            run_count: runs.len() as u32,
         };
         self.stats.pending_bytes += cost;
         if snapshot {
@@ -216,6 +328,7 @@ impl Store {
                     generation: self.stats.gaps,
                     bytes: 0,
                     groups: Vec::with_capacity(1),
+                    palette: None,
                 }),
                 first_line_id: self.next_line_id,
                 lines: Vec::new(),
@@ -226,6 +339,7 @@ impl Store {
 
         let tail = self.segments.back_mut().unwrap();
         let segment = Arc::make_mut(&mut tail.segment);
+        self.styles.publish(&mut segment.palette);
         for (event, entry) in group.iter().enumerate() {
             if matches!(entry.kind, Kind::Line(_)) {
                 tail.lines.push(LineIndex {
@@ -290,7 +404,8 @@ impl Store {
                 if bytes > MAX_PAGE_TEXT && !page.lines.is_empty() {
                     return page;
                 }
-                page.lines.push((Arc::clone(group), event));
+                page.lines
+                    .push((Arc::clone(group), event, segment.segment.palette.clone()));
             }
             end = start;
         }
@@ -436,7 +551,7 @@ struct Page {
     boundary: Boundary,
     before: u64,
     // Newest first, so the byte limit always preserves a contiguous suffix.
-    lines: Vec<(Group, usize)>,
+    lines: Vec<(Group, usize, Palette)>,
 }
 
 impl Page {
@@ -455,7 +570,7 @@ impl Page {
             self.boundary.next_line_id,
         )?;
         let first = self.before - self.lines.len() as u64;
-        for (i, (group, event)) in self.lines.iter().rev().enumerate() {
+        for (i, (group, event, palette)) in self.lines.iter().rev().enumerate() {
             if i != 0 {
                 out.write_all(b",")?;
             }
@@ -467,7 +582,7 @@ impl Page {
             write!(out, r#"{{"line_id":{line_id},"text":""#)?;
             write_text(&mut out, &entry.data, true)?;
             write!(out, r#"","wrapped":{wrapped}"#)?;
-            entry.write_runs(&mut out)?;
+            entry.write_runs(&mut out, palette)?;
             out.write_all(b"}")?;
         }
         out.write_all(b"]}")
@@ -569,7 +684,7 @@ impl View {
                 }
                 write_text(out, &event.data, true)?;
                 out.write_all(b"\"")?;
-                event.write_runs(out)?;
+                event.write_runs(out, &segment.palette)?;
                 out.write_all(b"}")?;
             }
             out.write_all(b"]}")?;
@@ -629,10 +744,12 @@ mod tests {
         store.record(Snapshot(80, 25), "screen");
         let run = StyleRun {
             offset: 3,
-            flags: 0x301,
-            fg: 0x01010203,
-            bg: 4,
-            underline: 196,
+            style: Style {
+                flags: 0x301,
+                fg: 0x01010203,
+                bg: 4,
+                underline: 196,
+            },
         };
         let text = "界a\"b";
         store.record_styled(Line(false), text, &[run]);
@@ -643,7 +760,10 @@ mod tests {
                 + size_of::<Event>()
                 + size_of::<LineIndex>()
                 + text.len()
-                + size_of::<StyleRun>()
+                + ARC_COUNTERS
+                + size_of::<Vec<Style>>()
+                + size_of::<Style>()
+                + size_of::<u32>()
         );
         store.record(Delta(80, 25), "d");
         let expected = json!([[3, 769, 0x01010203, 4, 196]]);
@@ -656,6 +776,112 @@ mod tests {
             expected
         );
         assert_eq!(plain(&view), "界a\"b\n");
+    }
+
+    fn color_run(offset: u32, color: i32) -> StyleRun {
+        StyleRun {
+            offset,
+            style: Style {
+                flags: 0x305,
+                fg: color,
+                bg: -1,
+                underline: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn palette_is_shared_across_frames_but_pinned_by_exports() {
+        let mut store = Store::new(1);
+        store.record(Snapshot(80, 25), "s");
+        let red = color_run(0, 1);
+        let blue = color_run(1, 4);
+        store.record_styled(Line(false), "a", &[red]);
+        store.record(Delta(80, 25), "");
+        let first_page = store.page(0, 1, 1);
+        let first_view = store.view(None);
+        store.record_styled(Line(false), "ab", &[red, blue]);
+        store.record(Delta(80, 25), "");
+        let second_page = store.page(0, 2, 2);
+        let second_view = store.view(None);
+
+        // The next checkpoint assigns index zero to a different color. Neither
+        // appending to the active palette nor evicting it can change old pages.
+        store.record(Snapshot(80, 25), "next");
+        store.record_styled(Line(false), "c", &[color_run(0, 2)]);
+        store.record(Delta(80, 25), "");
+        assert_eq!(store.boundary().oldest_line_id, 2);
+        let a = json!([[0, 0x305, 1, -1, 0]]);
+        let ab = json!([[0, 0x305, 1, -1, 0], [1, 0x305, 4, -1, 0]]);
+        assert_eq!(page_json(&first_page)["lines"][0]["runs"], a);
+        assert_eq!(timeline(&first_view)["segments"][0]["events"][1]["runs"], a);
+        assert_eq!(page_json(&second_page)["lines"][1]["runs"], ab);
+        assert_eq!(
+            timeline(&second_view)["segments"][0]["events"][3]["runs"],
+            ab
+        );
+        assert_eq!(
+            page_json(&store.page(0, 3, 1))["lines"][0]["runs"],
+            json!([[0, 0x305, 2, -1, 0]])
+        );
+    }
+
+    #[test]
+    fn literal_styles_and_large_offsets_survive_palette_saturation_and_gaps() {
+        let mut store = Store::new(1 << 20);
+        store.record(Snapshot(500, 25), "s");
+        let mut runs: Vec<_> = (0..300)
+            .map(|i| color_run(i, 0x01000000 + i as i32))
+            .collect();
+        runs.push(color_run(65536, 0x01000000));
+        let text = "x".repeat(65537);
+        store.record_styled(Line(false), &text, &runs);
+        store.record(Delta(500, 25), "");
+        let expected: Vec<_> = runs
+            .iter()
+            .map(|r| json!([r.offset, 0x305, r.style.fg, -1, 0]))
+            .collect();
+        let page = page_json(&store.page(0, 1, 1));
+        assert_eq!(page["lines"][0]["runs"], json!(expected));
+        assert_eq!(
+            timeline(&store.view(None))["segments"][0]["events"][1]["runs"],
+            json!(expected)
+        );
+
+        store.record(Snapshot(500, 25), "pending");
+        store.record_styled(Line(false), "lost", &[color_run(0, 8)]);
+        store.gap();
+        store.record(Snapshot(500, 25), "recovered");
+        store.record_styled(Line(false), "ok", &[color_run(0, 9), color_run(1, 8)]);
+        store.record(Delta(500, 25), "");
+        assert_eq!(
+            page_json(&store.page(1, 2, 1))["lines"][0]["runs"],
+            json!([[0, 0x305, 9, -1, 0], [1, 0x305, 8, -1, 0]])
+        );
+    }
+
+    #[test]
+    fn dense_repeated_styles_fit_the_budget_but_pages_limit_expanded_data() {
+        let mut store = Store::new(64 << 10);
+        store.record(Snapshot(500, 25), "s");
+        let text = "x".repeat(500);
+        let runs: Vec<_> = (0..500).map(|i| color_run(i, (i % 2) as i32)).collect();
+        for _ in 0..2 {
+            store.record(Snapshot(500, 25), "checkpoint");
+            for _ in 0..10 {
+                store.record_styled(Line(false), &text, &runs);
+            }
+            store.record(Delta(500, 25), "");
+        }
+        assert_eq!(store.boundary().oldest_line_id, 0);
+        assert!(store.stats.stored_bytes <= store.stats.budget_bytes);
+        let page = page_json(&store.page(0, 20, 128));
+        assert_eq!(page["lines"][0]["line_id"], 8);
+        assert_eq!(page["lines"][11]["line_id"], 19);
+        assert_eq!(
+            page["lines"][11]["runs"][499],
+            json!([499, 0x305, 1, -1, 0])
+        );
     }
 
     #[test]
