@@ -23,9 +23,46 @@ enum Kind {
     Line(bool),
 }
 
+// Matches HistoryRun in replay.cpp. Offsets refer to the sanitized UTF-8
+// text, not to JSON escapes, UTF-16 code units or terminal columns.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StyleRun {
+    offset: u32,
+    flags: u32,
+    fg: i32,
+    bg: i32,
+    underline: i32,
+}
+
 struct Event {
     kind: Kind,
     data: Box<str>,
+    runs: Box<[StyleRun]>,
+}
+
+impl Event {
+    fn payload_size(&self) -> usize {
+        self.data.len() + size_of_val(&*self.runs)
+    }
+
+    fn write_runs(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.runs.is_empty() {
+            return Ok(());
+        }
+        out.write_all(br#","runs":["#)?;
+        for (i, run) in self.runs.iter().enumerate() {
+            if i != 0 {
+                out.write_all(b",")?;
+            }
+            write!(
+                out,
+                "[{},{},{},{},{}]",
+                run.offset, run.flags, run.fg, run.bg, run.underline
+            )?;
+        }
+        out.write_all(b"]")
+    }
 }
 
 // A group ends at a safe frame boundary. Its line/resize events must never
@@ -110,6 +147,10 @@ impl Store {
     }
 
     fn record(&mut self, kind: Kind, data: &str) {
+        self.record_styled(kind, data, &[]);
+    }
+
+    fn record_styled(&mut self, kind: Kind, data: &str, runs: &[StyleRun]) {
         let snapshot = matches!(kind, Kind::Snapshot(..));
         if self.need_snapshot && !snapshot {
             return;
@@ -128,7 +169,7 @@ impl Store {
         } else {
             self.segments.back().unwrap().segment.bytes
         };
-        let mut cost = size_of::<Event>() + data.len();
+        let mut cost = size_of::<Event>() + data.len() + size_of_val(runs);
         if matches!(kind, Kind::Line(_)) {
             cost += size_of::<LineIndex>();
         }
@@ -146,6 +187,7 @@ impl Store {
         let event = Event {
             kind,
             data: data.into(),
+            runs: runs.into(),
         };
         self.stats.pending_bytes += cost;
         if snapshot {
@@ -244,7 +286,7 @@ impl Store {
             for line in segment.lines[lo..hi].iter().rev() {
                 let group = &segment.segment.groups[line.group as usize];
                 let event = line.event as usize;
-                bytes += group[event].data.len();
+                bytes += group[event].payload_size();
                 if bytes > MAX_PAGE_TEXT && !page.lines.is_empty() {
                     return page;
                 }
@@ -343,7 +385,7 @@ extern "C" fn rc_history_resize(cols: i32, rows: i32) {
     }
 }
 
-unsafe fn capture(kind: Kind, data: *const u8, len: usize) {
+unsafe fn capture(kind: Kind, data: *const u8, len: usize, runs: &[StyleRun]) {
     if let Some(mut history) = store() {
         let text = if len == 0 {
             ""
@@ -351,13 +393,26 @@ unsafe fn capture(kind: Kind, data: *const u8, len: usize) {
             // SAFETY: the native serializer lends valid UTF-8 for this call.
             unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len)) }
         };
-        history.record(kind, text);
+        history.record_styled(kind, text, runs);
     }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rc_history_line(data: *const u8, len: usize, wrapped: bool) {
-    unsafe { capture(Kind::Line(wrapped), data, len) };
+unsafe extern "C" fn rc_history_line(
+    data: *const u8,
+    len: usize,
+    wrapped: bool,
+    runs: *const StyleRun,
+    count: usize,
+) {
+    // SAFETY: capture_line lends its vector only for this call; data() can
+    // be null for the common case of an entirely default-style line.
+    let runs = if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(runs, count) }
+    };
+    unsafe { capture(Kind::Line(wrapped), data, len, runs) };
 }
 
 #[unsafe(no_mangle)]
@@ -373,7 +428,7 @@ unsafe extern "C" fn rc_history_frame(
     } else {
         Kind::Delta(cols, rows)
     };
-    unsafe { capture(kind, data, len) };
+    unsafe { capture(kind, data, len, &[]) };
 }
 
 #[derive(Default)]
@@ -411,7 +466,9 @@ impl Page {
             };
             write!(out, r#"{{"line_id":{line_id},"text":""#)?;
             write_text(&mut out, &entry.data, true)?;
-            write!(out, r#"","wrapped":{wrapped}}}"#)?;
+            write!(out, r#"","wrapped":{wrapped}"#)?;
+            entry.write_runs(&mut out)?;
+            out.write_all(b"}")?;
         }
         out.write_all(b"]}")
     }
@@ -511,7 +568,9 @@ impl View {
                     }
                 }
                 write_text(out, &event.data, true)?;
-                out.write_all(b"\"}")?;
+                out.write_all(b"\"")?;
+                event.write_runs(out)?;
+                out.write_all(b"}")?;
             }
             out.write_all(b"]}")?;
         }
@@ -562,6 +621,41 @@ mod tests {
             .unwrap();
         assert!(!output.contains(&b'\n'));
         serde_json::from_slice(&output).unwrap()
+    }
+
+    #[test]
+    fn style_changes_are_atomic_budgeted_and_never_replayed_as_input() {
+        let mut store = Store::new(1 << 20);
+        store.record(Snapshot(80, 25), "screen");
+        let run = StyleRun {
+            offset: 3,
+            flags: 0x301,
+            fg: 0x01010203,
+            bg: 4,
+            underline: 196,
+        };
+        let text = "界a\"b";
+        store.record_styled(Line(false), text, &[run]);
+        assert_eq!(store.boundary().next_line_id, 0);
+        assert_eq!(
+            store.stats.pending_bytes,
+            GROUP_COST
+                + size_of::<Event>()
+                + size_of::<LineIndex>()
+                + text.len()
+                + size_of::<StyleRun>()
+        );
+        store.record(Delta(80, 25), "d");
+        let expected = json!([[3, 769, 0x01010203, 4, 196]]);
+        let page = page_json(&store.page(0, 1, 1));
+        assert_eq!(page["lines"][0]["text"], text);
+        assert_eq!(page["lines"][0]["runs"], expected);
+        let view = store.view(None);
+        assert_eq!(
+            timeline(&view)["segments"][0]["events"][1]["runs"],
+            expected
+        );
+        assert_eq!(plain(&view), "界a\"b\n");
     }
 
     #[test]

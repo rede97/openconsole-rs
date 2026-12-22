@@ -17,7 +17,7 @@ Press **Ctrl+]** to detach. Run `openconsole-cli attach work` to reconnect, `ope
 
 The host runs independently of the CLI and DLL. Access is local to the same Windows user, logon and integrity level. For an additional credential, use `--key-file PATH` on creation and on each client command. See the [local protocol](docs/architecture.md).
 
-With history enabled, compatible [ConView](https://github.com/rede97/conview) clients can scroll back through output produced while detached. The host sends the current screen first; older main-screen rows are fetched on demand. Existing raw VT clients do not need to change.
+With history enabled, compatible [ConView](https://github.com/rede97/conview) clients can scroll back through output produced while detached. The host sends the current screen first; older main-screen rows are fetched on demand with their colors and text styles, without replaying old commands. Plain-text exports and raw VT clients need no style support.
 
 ## ConPTY compatibility
 

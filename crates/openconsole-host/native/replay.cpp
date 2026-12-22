@@ -5,7 +5,19 @@
 #include "session.h"
 #include <til/hash.h>
 
-extern "C" void rc_history_line(const char* data, size_t len, bool wrapped) noexcept;
+// Matches StyleRun in history.rs. Use UTF-8 offsets rather than cell indices:
+// clients can have a different Unicode width table than the native buffer.
+struct HistoryRun
+{
+    uint32_t offset;
+    uint32_t flags;
+    int32_t fg;
+    int32_t bg;
+    int32_t underline;
+};
+static_assert(sizeof(HistoryRun) == 20);
+
+extern "C" void rc_history_line(const char* data, size_t len, bool wrapped, const HistoryRun* runs, size_t count) noexcept;
 extern "C" void rc_history_resize(int cols, int rows) noexcept;
 extern "C" bool rc_history_checkpoint() noexcept;
 extern "C" void rc_history_frame(const char* data, size_t len, int cols, int rows, bool snapshot) noexcept;
@@ -59,6 +71,26 @@ namespace
             else
                 fmt::format_to(dst, FMT_COMPILE(";{};5;{}"), channel, index);
         }
+    }
+
+    int32_t history_color(TextColor color) noexcept
+    {
+        if (color.IsDefault()) return -1;
+        if (!color.IsRgb()) return color.GetIndex();
+        return 0x01000000 | (color.GetR() << 16) | (color.GetG() << 8) | color.GetB();
+    }
+
+    uint32_t history_flags(const TextAttribute& attr) noexcept
+    {
+        return (attr.IsIntense() ? 1u : 0u) |
+               (attr.IsFaint() ? 2u : 0u) |
+               (attr.IsItalic() ? 4u : 0u) |
+               (attr.IsBlinking() ? 8u : 0u) |
+               (attr.IsReverseVideo() ? 16u : 0u) |
+               (attr.IsInvisible() ? 32u : 0u) |
+               (attr.IsCrossedOut() ? 64u : 0u) |
+               (attr.IsOverlined() ? 128u : 0u) |
+               (static_cast<uint32_t>(attr.GetUnderlineStyle()) << 8);
     }
 
     // VtIo::FormatAttributes handles only the legacy console subset.
@@ -389,6 +421,7 @@ namespace
         std::string modes;
         std::string nextModes;
         std::string line;
+        std::vector<HistoryRun> runs;
     };
 
     History history;
@@ -397,6 +430,51 @@ namespace
     {
         history.buffer = nullptr;
         rc_history_gap();
+    }
+
+    void capture_line(const ROW& row)
+    {
+        auto& text = history.line;
+        auto& runs = history.runs;
+        text.clear();
+        runs.clear();
+
+        // Preserve painted spaces, but not the unpainted remainder of a wide
+        // console row. MeasureRight already excludes wide-character padding.
+        const auto wrapped = row.WasWrapForced();
+        auto limit = row.MeasureRight();
+        if (!wrapped && limit < row.GetReadableColumnCount())
+        {
+            til::CoordType end = 0;
+            for (const auto& run : row.Attributes().runs())
+            {
+                end += run.length;
+                const auto& a = run.value;
+                if (end > limit && (!a.GetBackground().IsDefault() || a.IsReverseVideo() ||
+                                    a.GetUnderlineStyle() != UnderlineStyle::NoUnderline || a.IsCrossedOut() || a.IsOverlined()))
+                {
+                    limit = end;
+                }
+            }
+        }
+        HistoryRun current{ 0, 0, -1, -1, -1 };
+        visit_runs(row, std::min(limit, row.GetReadableColumnCount()), [&](const TextAttribute& attr, auto x, auto end) {
+            const HistoryRun next{ static_cast<uint32_t>(text.size()), history_flags(attr),
+                                   history_color(attr.GetForeground()), history_color(attr.GetBackground()),
+                                   history_color(attr.GetUnderlineColor()) };
+            if (next.flags != current.flags || next.fg != current.fg || next.bg != current.bg || next.underline != current.underline)
+            {
+                runs.push_back(next);
+                current = next;
+            }
+            // Older clients only understand plain text. Never disclose a
+            // concealed glyph to them, to JSON consumers or through copying.
+            if (attr.IsInvisible())
+                text.append(static_cast<size_t>(end - x), ' ');
+            else
+                append_text(text, row.GetText(x, end));
+        });
+        rc_history_line(text.data(), text.size(), wrapped, runs.data(), runs.size());
     }
 
     void scroll(const TextBuffer& buffer, int count) noexcept
@@ -428,12 +506,7 @@ namespace
             return;
         for (auto y = 0; y < count; ++y)
         {
-            const auto& row = buffer.GetRowByOffset(y);
-            history.line.clear();
-            // MeasureRight preserves spaces on wrapped lines but omits the
-            // padding cell left when a wide glyph wrapped to the next row.
-            append_text(history.line, row.GetText(0, row.MeasureRight()));
-            rc_history_line(history.line.data(), history.line.size(), row.WasWrapForced());
+            capture_line(buffer.GetRowByOffset(y));
         }
     }
     catch (...)

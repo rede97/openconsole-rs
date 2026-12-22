@@ -103,7 +103,13 @@ fn producer() {
     let advance = Event::new(&name, "advance");
     let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
     for s in [
-        "\x1b[H\x1b[2Jone\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight\r\nnine",
+        concat!(
+            "\x1b[H\x1b[2J\x1b[48;2;0;0;0m   \x1b[0m\r\n",
+            "a\x1b[8mSECRET\x1b[0mb\r\n",
+            "\x1b[1;3;4:3;38;2;1;2;3;48;5;25;58:5:196mthree\x1b[0m\r\n",
+            "界\x1b[91;7;9mX\x1b[0m.\x1b[44m  \x1b[0m\r\n",
+            "five\r\nsix\r\nseven\r\neight\r\nnine"
+        ),
         "\r\nten\r\neleven",
         "\x1b[?1049h\x1b[Halternate\r\nalt\r\nalt\r\nalt\r\nalt\r\nDONE",
     ] {
@@ -168,6 +174,27 @@ fn paged_scrollback_tracks_the_real_snapshot() {
     // Request the original cutoff after more output: the seam must not move.
     let page = peer.page(id, generation, end);
     assert_eq!(page["lines"][0]["text"], "three");
+    assert_eq!(
+        page["lines"][0]["runs"],
+        json!([[0, 0x305, 0x01010203, 25, 196]])
+    );
+    assert_eq!(page["lines"][1]["text"], "界X.  ");
+    assert_eq!(
+        page["lines"][1]["runs"],
+        json!([[3, 0x50, 9, -1, -1], [4, 0, -1, -1, -1], [5, 0, -1, 4, -1]])
+    );
+    assert!(page["lines"][2].get("runs").is_none());
+    let older = peer.page(id, generation, end - 3);
+    let lines = older["lines"].as_array().unwrap();
+    let blank = &lines[lines.len() - 2];
+    assert_eq!(blank["text"], "   ");
+    assert_eq!(blank["runs"], json!([[0, 0, -1, 0x01000000, -1]]));
+    let masked = lines.last().unwrap();
+    assert_eq!(masked["text"], "a      b");
+    assert_eq!(
+        masked["runs"],
+        json!([[1, 32, -1, -1, -1], [7, 0, -1, -1, -1]])
+    );
     assert_eq!(page["lines"][2]["line_id"], end - 1);
     assert_eq!(page["lines"][2]["text"], "five");
     advance.signal();
