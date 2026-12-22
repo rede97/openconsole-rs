@@ -1,4 +1,5 @@
-//! Local ReConsole session transport and Windows credentials. No host runtime.
+//! Local OpenConsole session transport and Windows credentials. No host runtime.
+//! The v1 pipe prefix and authentication transcript remain wire-compatible with ReConsole.
 
 mod auth;
 pub mod client;

@@ -1,11 +1,11 @@
 [package]
-name = "reconsole-cli"
-default-run = "reconsole"
+name = "openconsole-cli"
+default-run = "openconsole-cli"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "reconsole"
+name = "openconsole-cli"
 path = "src/main.rs"
 test = false
 bench = false
@@ -17,7 +17,7 @@ test = false
 bench = false
 
 [dependencies]
-reconsole-protocol.workspace = true
+openconsole-protocol.workspace = true
 serde_json.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",

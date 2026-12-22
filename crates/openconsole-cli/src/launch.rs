@@ -1,4 +1,4 @@
-use reconsole_protocol::{handoff, pipe::Session};
+use openconsole_protocol::{handoff, pipe::Session};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;

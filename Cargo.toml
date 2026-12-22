@@ -1,17 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/reconsole-host",
-    "crates/reconsole-protocol",
-    "crates/reconsole-cli",
-    "crates/reconsole-service",
-    "crates/reconsole-view",
-]
-default-members = [
-    "crates/reconsole-host",
-    "crates/reconsole-protocol",
-    "crates/reconsole-cli",
-    "crates/reconsole-service",
+    "crates/openconsole-host",
+    "crates/openconsole-protocol",
+    "crates/openconsole-cli",
 ]
 
 [workspace.package]
@@ -19,7 +11,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-reconsole-protocol = { path = "crates/reconsole-protocol" }
+openconsole-protocol = { path = "crates/openconsole-protocol" }
 getrandom = "0.4"
 serde_json = "1"
 windows-sys = "0.61.2"

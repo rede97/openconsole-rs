@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-use reconsole_protocol::{Secret, credential, generate_key, handoff, pipe};
+use openconsole_protocol::{Secret, credential, generate_key, handoff, pipe};
 mod history;
 mod session;
 mod snapshot;

@@ -1,5 +1,5 @@
 [package]
-name = "reconsole-host"
+name = "openconsole-host"
 version.workspace = true
 edition.workspace = true
 
@@ -9,7 +9,7 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
-reconsole-protocol.workspace = true
+openconsole-protocol.workspace = true
 serde_json.workspace = true
 
 [[test]]

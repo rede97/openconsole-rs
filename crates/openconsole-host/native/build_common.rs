@@ -43,7 +43,9 @@ fn ensure_terminal(root: &Path) -> PathBuf {
             "submodule",
             "update",
             "--init",
-            "--recursive",
+            "--checkout",
+            "--",
+            "terminal",
         ]));
     }
 

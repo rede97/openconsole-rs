@@ -1,4 +1,4 @@
-use reconsole_protocol::pipe::{self, Listener, Session};
+use openconsole_protocol::pipe::{self, Listener, Session};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::sync::{Arc, Condvar, Mutex};

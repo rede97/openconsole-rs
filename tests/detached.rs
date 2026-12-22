@@ -26,14 +26,15 @@ fn cli() -> Command {
     static BUILD: std::sync::Once = std::sync::Once::new();
     BUILD.call_once(|| {
         let mut cargo = Command::new(env!("CARGO"));
-        cargo.args(["build", "--quiet", "-p", "reconsole-cli"]);
+        cargo.args(["build", "--quiet", "-p", "openconsole-cli"]);
         if !cfg!(debug_assertions) {
             cargo.arg("--release");
         }
         assert!(cargo.status().unwrap().success());
     });
     Command::new(
-        std::path::Path::new(env!("CARGO_BIN_EXE_OpenConsole")).with_file_name("reconsole.exe"),
+        std::path::Path::new(env!("CARGO_BIN_EXE_OpenConsole"))
+            .with_file_name("openconsole-cli.exe"),
     )
 }
 

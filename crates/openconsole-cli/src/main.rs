@@ -1,6 +1,6 @@
 mod launch;
 
-use reconsole_protocol::{
+use openconsole_protocol::{
     Secret,
     client::{self, TIMEOUT, control, request},
     credential, generate_key, pipe,
@@ -26,16 +26,16 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const HELP: &str = "\
-reconsole start NAME [--cols N --rows N] [--history SIZE] -- PROGRAM [ARGS...]
-reconsole list
-reconsole info NAME
-reconsole snapshot NAME [--format text|json]
-reconsole history NAME [--format text|json] [--limit SIZE]
-reconsole attach NAME [--size-policy fit|preserve] [--cols N --rows N]
-reconsole detach NAME
-reconsole resize NAME COLS ROWS
-reconsole kill NAME
-reconsole help
+openconsole-cli start NAME [--cols N --rows N] [--history SIZE] -- PROGRAM [ARGS...]
+openconsole-cli list
+openconsole-cli info NAME
+openconsole-cli snapshot NAME [--format text|json]
+openconsole-cli history NAME [--format text|json] [--limit SIZE]
+openconsole-cli attach NAME [--size-policy fit|preserve] [--cols N --rows N]
+openconsole-cli detach NAME
+openconsole-cli resize NAME COLS ROWS
+openconsole-cli kill NAME
+openconsole-cli help
 
 Session options (before -- PROGRAM):
   --namespace NAME  Select a namespace (default: default)
@@ -435,7 +435,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         return list(&scope, key.as_ref());
     }
     let Some((name, args)) = rest.split_first() else {
-        return Err(invalid("missing session name; see reconsole help"));
+        return Err(invalid("missing session name; see openconsole-cli help"));
     };
     let session = scope.session(
         name.to_str()
@@ -468,7 +468,9 @@ fn run(args: &[OsString]) -> io::Result<()> {
             control(session, "session.resize", Size::parse(cols, rows)?.params()).map(drop)
         }
         ("kill", []) => control(session, "session.terminate", json!({})).map(drop),
-        _ => Err(invalid("invalid command or arguments; see reconsole help")),
+        _ => Err(invalid(
+            "invalid command or arguments; see openconsole-cli help",
+        )),
     }
 }
 
@@ -476,7 +478,7 @@ fn main() -> ExitCode {
     match run(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "reconsole: {e}");
+            let _ = writeln!(io::stderr(), "openconsole-cli: {e}");
             ExitCode::FAILURE
         }
     }
