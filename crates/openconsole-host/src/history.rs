@@ -4,6 +4,16 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 const MAX_SEGMENT: usize = 16 << 20;
+const MAX_PAGE_ROWS: usize = 128;
+const MAX_PAGE_TEXT: usize = 128 << 10;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Boundary {
+    pub sequence: u64,
+    pub generation: u64,
+    pub oldest_line_id: u64,
+    pub next_line_id: u64,
+}
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -29,11 +39,25 @@ struct Segment {
     groups: Vec<Group>,
 }
 
+// Both offsets fit in u32 because the entire segment is at most MAX_SEGMENT.
+struct LineIndex {
+    group: u32,
+    event: u32,
+}
+
+// Keep the index out of the shared timeline: a concurrent View must not
+// force the writer to copy every line index when appending a frame.
+struct IndexedSegment {
+    segment: Arc<Segment>,
+    first_line_id: u64,
+    lines: Vec<LineIndex>,
+}
+
 // Charge logical record storage, including Arc counters and the references
 // held by the containers. In particular, empty lines are not free.
 const ARC_COUNTERS: usize = 2 * size_of::<usize>();
 const GROUP_COST: usize = size_of::<Group>() + ARC_COUNTERS;
-const SEGMENT_COST: usize = size_of::<Segment>() + size_of::<Arc<Segment>>() + ARC_COUNTERS;
+const SEGMENT_COST: usize = size_of::<Segment>() + size_of::<IndexedSegment>() + ARC_COUNTERS;
 
 #[derive(Clone, Copy, Default)]
 struct Stats {
@@ -46,7 +70,10 @@ struct Stats {
 
 struct Store {
     stats: Stats,
-    segments: VecDeque<Arc<Segment>>,
+    segments: VecDeque<IndexedSegment>,
+    sequence: u64,
+    generation_start: u64,
+    next_line_id: u64,
     pending: Vec<Event>,
     need_snapshot: bool,
     delta_bytes: usize,
@@ -60,6 +87,9 @@ impl Store {
                 ..Stats::default()
             },
             segments: VecDeque::new(),
+            sequence: 0,
+            generation_start: 0,
+            next_line_id: 0,
             pending: Vec::new(),
             need_snapshot: true,
             delta_bytes: 0,
@@ -75,6 +105,7 @@ impl Store {
         self.pending = Vec::new();
         self.stats.pending_bytes = 0;
         self.stats.gaps += 1;
+        self.generation_start = self.next_line_id;
         self.need_snapshot = true;
     }
 
@@ -95,9 +126,12 @@ impl Store {
         let base = if new_segment {
             0
         } else {
-            self.segments.back().unwrap().bytes
+            self.segments.back().unwrap().segment.bytes
         };
         let mut cost = size_of::<Event>() + data.len();
+        if matches!(kind, Kind::Line(_)) {
+            cost += size_of::<LineIndex>();
+        }
         if self.pending.is_empty() {
             cost += GROUP_COST;
         }
@@ -135,34 +169,100 @@ impl Store {
         if new_segment {
             let header = SEGMENT_COST + GROUP_COST + size_of::<Event>();
             self.delta_bytes = bytes - header - group[0].data.len();
-            self.segments.push_back(Arc::new(Segment {
-                generation: self.stats.gaps,
-                bytes,
-                groups: vec![group],
-            }));
+            self.segments.push_back(IndexedSegment {
+                segment: Arc::new(Segment {
+                    generation: self.stats.gaps,
+                    bytes: 0,
+                    groups: Vec::with_capacity(1),
+                }),
+                first_line_id: self.next_line_id,
+                lines: Vec::new(),
+            });
         } else {
-            // A concurrent view only forces a copy of the group references,
-            // never the payloads or the potentially many lines in a group.
-            let tail = Arc::make_mut(self.segments.back_mut().unwrap());
-            tail.groups.push(group);
-            tail.bytes += bytes;
             self.delta_bytes += bytes;
         }
+
+        let tail = self.segments.back_mut().unwrap();
+        let segment = Arc::make_mut(&mut tail.segment);
+        for (event, entry) in group.iter().enumerate() {
+            if matches!(entry.kind, Kind::Line(_)) {
+                tail.lines.push(LineIndex {
+                    group: segment.groups.len() as u32,
+                    event: event as u32,
+                });
+                self.next_line_id += 1;
+            }
+        }
+        segment.groups.push(group);
+        segment.bytes += bytes;
+        self.sequence += 1;
         self.stats.stored_bytes += bytes;
         while self.stats.stored_bytes > self.stats.budget_bytes && self.segments.len() > 1 {
-            self.stats.stored_bytes -= self.segments.pop_front().unwrap().bytes;
+            self.stats.stored_bytes -= self.segments.pop_front().unwrap().segment.bytes;
             self.stats.evicted_segments += 1;
         }
+    }
+
+    fn boundary(&self) -> Boundary {
+        let retained = self.segments.front().map_or(0, |s| s.first_line_id);
+        Boundary {
+            sequence: self.sequence,
+            generation: self.stats.gaps,
+            oldest_line_id: self.generation_start.max(retained),
+            next_line_id: self.next_line_id,
+        }
+    }
+
+    fn page(&self, generation: u64, before: u64, rows: usize) -> Page {
+        let boundary = self.boundary();
+        let mut page = Page {
+            boundary,
+            before,
+            lines: Vec::new(),
+        };
+        if generation != boundary.generation
+            || before <= boundary.oldest_line_id
+            || before > boundary.next_line_id
+        {
+            return page;
+        }
+
+        let first = boundary
+            .oldest_line_id
+            .max(before.saturating_sub(rows.min(MAX_PAGE_ROWS) as u64));
+        page.lines.reserve_exact((before - first) as usize);
+        let mut end = before;
+        let mut bytes = 0;
+        while end > first {
+            // Equal starts are common with screen-only updates. Skip all
+            // segments without a line below the exclusive cursor in one seek.
+            let n = self.segments.partition_point(|s| s.first_line_id < end);
+            let segment = &self.segments[n - 1];
+            let start = segment.first_line_id.max(first);
+            let lo = (start - segment.first_line_id) as usize;
+            let hi = (end - segment.first_line_id) as usize;
+            for line in segment.lines[lo..hi].iter().rev() {
+                let group = &segment.segment.groups[line.group as usize];
+                let event = line.event as usize;
+                bytes += group[event].data.len();
+                if bytes > MAX_PAGE_TEXT && !page.lines.is_empty() {
+                    return page;
+                }
+                page.lines.push((Arc::clone(group), event));
+            }
+            end = start;
+        }
+        page
     }
 
     fn view(&self, limit: Option<usize>) -> View {
         let mut remaining = limit.unwrap_or(usize::MAX);
         let mut count = 0;
-        for segment in self.segments.iter().rev() {
-            if count != 0 && segment.bytes > remaining {
+        for indexed in self.segments.iter().rev() {
+            if count != 0 && indexed.segment.bytes > remaining {
                 break;
             }
-            remaining = remaining.saturating_sub(segment.bytes);
+            remaining = remaining.saturating_sub(indexed.segment.bytes);
             count += 1;
         }
         View {
@@ -170,7 +270,7 @@ impl Store {
             segments: self
                 .segments
                 .range(self.segments.len() - count..)
-                .cloned()
+                .map(|s| Arc::clone(&s.segment))
                 .collect(),
         }
     }
@@ -187,6 +287,27 @@ pub fn init(budget: usize) {
 
 fn store() -> Option<MutexGuard<'static, Store>> {
     HISTORY.get().map(|history| history.lock().unwrap())
+}
+
+pub(crate) fn enabled() -> bool {
+    HISTORY.get().is_some()
+}
+
+pub(crate) fn boundary() -> Boundary {
+    store().map(|s| s.boundary()).unwrap_or_default()
+}
+
+pub(crate) fn write_page(
+    out: impl Write,
+    session_id: &str,
+    generation: u64,
+    before: u64,
+    rows: usize,
+) -> io::Result<()> {
+    let page = store()
+        .map(|s| s.page(generation, before, rows))
+        .unwrap_or_default();
+    page.write(out, session_id)
 }
 
 pub fn info() -> Value {
@@ -253,6 +374,47 @@ unsafe extern "C" fn rc_history_frame(
         Kind::Delta(cols, rows)
     };
     unsafe { capture(kind, data, len) };
+}
+
+#[derive(Default)]
+struct Page {
+    boundary: Boundary,
+    before: u64,
+    // Newest first, so the byte limit always preserves a contiguous suffix.
+    lines: Vec<(Group, usize)>,
+}
+
+impl Page {
+    fn write(&self, mut out: impl Write, session_id: &str) -> io::Result<()> {
+        out.write_all(br#"{"session_id":""#)?;
+        write_text(&mut out, session_id, true)?;
+        write!(
+            out,
+            concat!(
+                r#"","generation":{},"sequence":{},"#,
+                r#""oldest_line_id":{},"next_line_id":{},"lines":["#
+            ),
+            self.boundary.generation,
+            self.boundary.sequence,
+            self.boundary.oldest_line_id,
+            self.boundary.next_line_id,
+        )?;
+        let first = self.before - self.lines.len() as u64;
+        for (i, (group, event)) in self.lines.iter().rev().enumerate() {
+            if i != 0 {
+                out.write_all(b",")?;
+            }
+            let line_id = first + i as u64;
+            let entry = &group[*event];
+            let Kind::Line(wrapped) = entry.kind else {
+                unreachable!()
+            };
+            write!(out, r#"{{"line_id":{line_id},"text":""#)?;
+            write_text(&mut out, &entry.data, true)?;
+            write!(out, r#"","wrapped":{wrapped}}}"#)?;
+        }
+        out.write_all(b"]}")
+    }
 }
 
 #[derive(Default)]
@@ -394,6 +556,116 @@ mod tests {
         serde_json::from_str(text).unwrap()
     }
 
+    fn page_json(page: &Page) -> Value {
+        let mut output = Vec::new();
+        page.write(&mut output, "0123456789abcdef0123456789abcdef")
+            .unwrap();
+        assert!(!output.contains(&b'\n'));
+        serde_json::from_slice(&output).unwrap()
+    }
+
+    #[test]
+    fn pages_publish_only_committed_rows_and_preserve_wraps() {
+        let mut store = Store::new(1 << 20);
+        assert_eq!(store.boundary(), Boundary::default());
+        store.record(Snapshot(80, 25), "screen");
+        let initial = store.boundary();
+        assert_eq!(initial.sequence, 1);
+        store.record(Snapshot(80, 25), "private");
+        store.record(Delta(80, 25), "");
+        store.record(Line(true), "界 ");
+        store.record(Resize(100, 20), "");
+        store.record(Line(false), "");
+        store.record(Line(false), "\"\\\n ");
+        assert_eq!(store.boundary(), initial);
+        assert!(store.page(0, 3, 3).lines.is_empty());
+
+        store.record(Delta(100, 20), "");
+        let committed = store.boundary();
+        assert_eq!(
+            page_json(&store.page(0, 3, 3)),
+            json!({
+                "session_id": "0123456789abcdef0123456789abcdef",
+                "generation": 0, "sequence": 2, "oldest_line_id": 0, "next_line_id": 3,
+                "lines": [
+                    {"line_id": 0, "text": "界 ", "wrapped": true},
+                    {"line_id": 1, "text": "", "wrapped": false},
+                    {"line_id": 2, "text": "\"\\\n ", "wrapped": false}
+                ]
+            })
+        );
+        assert_eq!(store.boundary(), committed);
+    }
+
+    #[test]
+    fn backward_pages_skip_screen_only_segments_and_stop_at_gaps() {
+        let mut store = Store::new(1 << 20);
+        store.record(Snapshot(80, 25), "s");
+        store.record(Line(false), "a");
+        store.record(Line(true), "b");
+        store.record(Delta(80, 25), "");
+        for _ in 0..3 {
+            store.record(Snapshot(80, 25), "s");
+            store.record(Delta(80, 25), "d");
+        }
+        store.record(Snapshot(80, 25), "s");
+        store.record(Line(false), "c");
+        store.record(Line(false), "d");
+        store.record(Delta(80, 25), "");
+        let earlier = store.page(0, 3, 2);
+        store.record(Line(false), "discarded");
+        store.gap();
+        assert_eq!(
+            store.boundary(),
+            Boundary {
+                sequence: 6,
+                generation: 1,
+                oldest_line_id: 4,
+                next_line_id: 4,
+            }
+        );
+        store.record(Snapshot(80, 25), "recovered");
+        store.record(Line(false), "new");
+        store.record(Delta(80, 25), "");
+        for (generation, before) in [(0, 5), (1, 4), (1, 6), (1, 0)] {
+            let page = store.page(generation, before, 128);
+            assert!(page.lines.is_empty());
+            assert_eq!(page.boundary, store.boundary());
+        }
+        assert_eq!(
+            page_json(&store.page(1, 5, 128))["lines"],
+            json!([{"line_id": 4, "text": "new", "wrapped": false}])
+        );
+        assert_eq!(
+            page_json(&earlier)["lines"],
+            json!([
+                {"line_id": 1, "text": "b", "wrapped": true},
+                {"line_id": 2, "text": "c", "wrapped": false}
+            ])
+        );
+    }
+
+    #[test]
+    fn page_limits_take_a_suffix_and_allow_one_oversized_row() {
+        let mut store = Store::new(1 << 20);
+        store.record(Snapshot(80, 25), "s");
+        let large = "x".repeat(MAX_PAGE_TEXT + 1);
+        store.record(Line(false), &large);
+        store.record(Line(true), "older");
+        store.record(Line(false), &large[..MAX_PAGE_TEXT]);
+        for _ in 0..129 {
+            store.record(Line(false), "");
+        }
+        store.record(Delta(80, 25), "");
+        let newest = page_json(&store.page(0, 132, usize::MAX));
+        assert_eq!(newest["lines"][0]["line_id"], 4);
+        assert_eq!(newest["lines"][127]["line_id"], 131);
+        let limited = page_json(&store.page(0, 4, 4));
+        assert_eq!(limited["lines"][0]["line_id"], 2);
+        assert_eq!(limited["lines"][1]["line_id"], 3);
+        assert_eq!(page_json(&store.page(0, 1, 1))["lines"][0]["text"], large);
+    }
+
     #[test]
     fn views_publish_whole_frames_and_escape_controls() {
         let mut store = Store::new(1 << 20);
@@ -436,6 +708,7 @@ mod tests {
         store.record(Delta(80, 25), "");
         store.record(Line(false), "new");
         let old = store.view(None);
+        let page = store.page(0, 1, 1);
         assert!(old.stats.pending_bytes > large.len());
         assert_eq!(old.stats.evicted_segments, 0);
 
@@ -443,6 +716,14 @@ mod tests {
         let current = store.view(None);
         assert_eq!(plain(&old), "old\n");
         assert_eq!(plain(&current), "new\n");
+        assert_eq!(page_json(&page)["lines"][0]["text"], "old");
+        assert!(store.page(0, 1, 1).lines.is_empty());
+        let latest = page_json(&store.page(0, 2, 128));
+        assert_eq!(latest["oldest_line_id"], 1);
+        assert_eq!(
+            latest["lines"],
+            json!([{"line_id": 1, "text": "new", "wrapped": false}])
+        );
         assert_eq!(current.stats.evicted_segments, 1);
         assert_eq!(current.stats.pending_bytes, 0);
         assert_eq!(current.stats.stored_bytes, current.segments[0].bytes);
@@ -457,7 +738,7 @@ mod tests {
             store.record(Line(text != "c"), text);
             store.record(Delta(80, 25), "d");
         }
-        let last_two = store.segments.iter().skip(1).map(|s| s.bytes).sum();
+        let last_two = store.segments.iter().skip(1).map(|s| s.segment.bytes).sum();
         assert_eq!(plain(&store.view(None)), "abc\n");
         assert_eq!(plain(&store.view(Some(last_two))), "bc\n");
         assert_eq!(plain(&store.view(Some(last_two - 1))), "c\n");

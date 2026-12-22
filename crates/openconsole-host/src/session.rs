@@ -1,7 +1,8 @@
+use crate::history::{self, Boundary};
 use openconsole_protocol::pipe::{self, Listener, Session};
 use serde_json::{Value, json};
 use std::io::{self, Write};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,9 @@ struct Queue {
     live_bytes: usize,
     sending: bool,
     closed: bool,
+    framed: bool,
+    pending: bool,
+    last: Option<Boundary>,
 }
 
 static OUTPUT: Mutex<Queue> = Mutex::new(Queue {
@@ -30,6 +34,9 @@ static OUTPUT: Mutex<Queue> = Mutex::new(Queue {
     live_bytes: 0,
     sending: false,
     closed: true,
+    framed: false,
+    pending: false,
+    last: None,
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -48,11 +55,17 @@ unsafe extern "C" fn rc_enqueue(data: *const u8, len: usize, snapshot: bool) -> 
     } else {
         (2 << 20) - q.live_bytes
     };
-    if len > remaining {
+    let cost = len.saturating_add(if q.framed { 4 } else { 0 });
+    if cost > remaining {
         q.closed = true;
-    } else {
+    } else if len != 0 {
         if !snapshot {
-            q.live_bytes += len;
+            q.live_bytes += cost;
+        }
+        if q.framed {
+            // Never inject markers into raw VT: an application can emit any escape sequence.
+            q.bytes.extend_from_slice(&(len as u32).to_le_bytes());
+            q.pending = true;
         }
         // SAFETY: the native writer keeps the string alive for this call only.
         q.bytes
@@ -60,6 +73,38 @@ unsafe extern "C" fn rc_enqueue(data: *const u8, len: usize, snapshot: bool) -> 
     }
     CHANGED.notify_one();
     !q.closed
+}
+
+// Called with LockConsole held after native capture, before the next writer.
+// The stream writer can split a record anywhere, but cannot reorder records.
+#[unsafe(no_mangle)]
+extern "C" fn rc_history_boundary() {
+    let mut q = OUTPUT.lock().unwrap();
+    if !q.framed || q.closed {
+        return;
+    }
+    let mark = history::boundary();
+    if !q.pending && q.last == Some(mark) {
+        return;
+    }
+    const BYTES: usize = 4 + 4 * 8;
+    if q.live_bytes + BYTES > 2 << 20 {
+        q.closed = true;
+    } else {
+        q.bytes.extend_from_slice(&0u32.to_le_bytes());
+        for n in [
+            mark.sequence,
+            mark.generation,
+            mark.oldest_line_id,
+            mark.next_line_id,
+        ] {
+            q.bytes.extend_from_slice(&n.to_le_bytes());
+        }
+        q.live_bytes += BYTES;
+        q.pending = false;
+        q.last = Some(mark);
+    }
+    CHANGED.notify_one();
 }
 
 #[unsafe(no_mangle)]
@@ -177,6 +222,7 @@ impl<'s> Connection<'s> {
         pid: u32,
         stream: Listener,
         size: Option<Grid>,
+        framed: bool,
     ) -> io::Result<Self> {
         let stream = Arc::new(stream);
         let reader = stream.clone();
@@ -196,7 +242,10 @@ impl<'s> Connection<'s> {
             if *phase == Seat::Cancelled {
                 return;
             }
-            *OUTPUT.lock().unwrap() = Queue::default();
+            *OUTPUT.lock().unwrap() = Queue {
+                framed,
+                ..Queue::default()
+            };
             let _attachment = Attachment;
             let (cols, rows) = size.map_or((0, 0), |s| (s.cols, s.rows));
             if unsafe { rc_attach(cols, rows) } < 0 {
@@ -287,9 +336,27 @@ fn grid(params: &Value) -> Result<Grid, RpcError> {
     })
 }
 
-// Neither read-only transfer acquires the interactive seat.
+// A PID or pipe name can be reused after exit. This public identifier is
+// scoped to one host lifetime; it does not replace pipe authentication.
+fn session_id() -> Result<&'static str, RpcError> {
+    static ID: LazyLock<Option<String>> = LazyLock::new(|| {
+        let random = openconsole_protocol::generate_key().ok()?;
+        let id = u128::from_le_bytes(random[..16].try_into().unwrap());
+        Some(format!("{id:032x}"))
+    });
+    ID.as_deref()
+        .ok_or((-32000, "session identity unavailable"))
+}
+
+// Read-only transfers never acquire the interactive seat.
 enum Source {
     History(Option<usize>),
+    Page {
+        id: &'static str,
+        generation: u64,
+        before: u64,
+        rows: usize,
+    },
     Snapshot,
 }
 
@@ -301,9 +368,14 @@ struct Export {
 
 impl Export {
     fn reserve(session: Session<'_>, params: &Value, snapshot: bool) -> Result<Self, RpcError> {
-        let json = match params.get("format").map(Value::as_str) {
-            None | Some(Some("text")) => false,
-            Some(Some("json")) => true,
+        let format = params
+            .get("format")
+            .map(Value::as_str)
+            .unwrap_or(Some("text"))
+            .ok_or(INVALID)?;
+        let json = match format {
+            "text" => false,
+            "json" | "lines" => true,
             _ => return Err(INVALID),
         };
         let limit = params
@@ -316,7 +388,30 @@ impl Export {
                     .ok_or(INVALID)
             })
             .transpose()?;
-        let (channel, source) = if snapshot {
+        let (channel, source) = if format == "lines" {
+            if snapshot || limit.is_some() || !history::enabled() {
+                return Err(INVALID);
+            }
+            let id = session_id()?;
+            if params["session_id"].as_str() != Some(id) {
+                return Err((-32005, "session changed"));
+            }
+            let generation = params["generation"].as_u64().ok_or(INVALID)?;
+            let before = params["before"].as_u64().ok_or(INVALID)?;
+            let rows = params["rows"]
+                .as_u64()
+                .filter(|n| (1..=128).contains(n))
+                .ok_or(INVALID)? as usize;
+            (
+                "hist",
+                Source::Page {
+                    id,
+                    generation,
+                    before,
+                    rows,
+                },
+            )
+        } else if snapshot {
             if limit.is_some() {
                 return Err(INVALID);
             }
@@ -337,6 +432,12 @@ impl Export {
         let mut out = io::BufWriter::with_capacity(pipe::HISTORY_CHUNK, ExportWriter(&self.stream));
         match self.source {
             Source::History(limit) => crate::history::view(limit).write(&mut out, self.json)?,
+            Source::Page {
+                id,
+                generation,
+                before,
+                rows,
+            } => history::write_page(&mut out, id, generation, before, rows)?,
             Source::Snapshot => crate::snapshot::write(&mut out, self.json)?,
         }
         out.flush()?;
@@ -366,7 +467,7 @@ impl Write for ExportWriter<'_> {
 
 enum Action {
     None,
-    Attach(Listener, Option<Grid>),
+    Attach(Listener, Option<Grid>, bool),
     Export(Export),
     Terminate,
 }
@@ -399,6 +500,7 @@ fn handle(
             // Observe attachment and grid on the same side of the resize commit.
             let phase = active.as_ref().map(|c| c.seat.lock().unwrap());
             let (cols, rows) = size()?;
+            let mut negotiated = None;
             if req["method"] == "session.history" || req["method"] == "session.snapshot" {
                 action = Action::Export(Export::reserve(
                     session,
@@ -414,16 +516,28 @@ fn handle(
                 } else {
                     None
                 };
+                if let Some(version) = params.get("scrollback") {
+                    if version.as_u64() != Some(1) {
+                        return Err(INVALID);
+                    }
+                    if history::enabled() {
+                        negotiated = Some(session_id()?);
+                    }
+                }
                 let stream =
                     Listener::new(session, "vt").map_err(|_| (-32000, "cannot reserve VT pipe"))?;
-                action = Action::Attach(stream, requested);
+                action = Action::Attach(stream, requested, negotiated.is_some());
             }
-            json!({
+            let mut info = json!({
                 "name":session.name, "namespace":session.scope.name(), "owner":session.scope.owner(),
                 "auth":session.auth_mode(), "pid":std::process::id(),
                 "cols":cols, "rows":rows, "attached":phase.as_deref() == Some(&Seat::Attached),
-                "history":crate::history::info()
-            })
+                "history":history::info()
+            });
+            if let Some(id) = negotiated {
+                info["scrollback"] = json!({"version":1, "session_id":id});
+            }
+            info
         }
         "session.resize" => {
             let size = grid(params)?;
@@ -488,8 +602,8 @@ fn serve_control<'s, 'env: 's>(
         }
         ctl.disconnect();
         match action {
-            Action::Attach(stream, size) if sent => {
-                active = Connection::start(scope, session, pid, stream, size).ok();
+            Action::Attach(stream, size, framed) if sent => {
+                active = Connection::start(scope, session, pid, stream, size, framed).ok();
             }
             Action::Export(export) if sent => {
                 // The named pipe permits only one outstanding transfer.

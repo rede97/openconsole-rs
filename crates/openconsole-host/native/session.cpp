@@ -14,6 +14,7 @@ std::string reconsole_snapshot();
 extern "C" bool rc_enqueue(const char* data, size_t size, bool snapshot) noexcept;
 extern "C" void rc_drain() noexcept;
 extern "C" void rc_abort_stream() noexcept;
+extern "C" void rc_history_boundary() noexcept;
 
 namespace
 {
@@ -99,6 +100,10 @@ void reconsole::commit() noexcept
         record();
     }
     publish(false);
+    if (historyEnabled && (phase == Phase::Live || phase == Phase::Preview))
+    {
+        rc_history_boundary();
+    }
 }
 
 // The reader waits outside LockConsole. If the application pauses indefinitely
@@ -125,6 +130,10 @@ void reconsole::finish() noexcept
     if (input)
     {
         publish(true);
+        if (historyEnabled)
+        {
+            rc_history_boundary();
+        }
         rc_drain();
     }
 }

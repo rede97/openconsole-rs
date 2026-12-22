@@ -15,6 +15,8 @@ mod differential;
 mod history;
 #[path = "detached/resize.rs"]
 mod resize;
+#[path = "detached/scrollback.rs"]
+mod scrollback;
 #[path = "detached/snapshot.rs"]
 mod snapshot;
 
