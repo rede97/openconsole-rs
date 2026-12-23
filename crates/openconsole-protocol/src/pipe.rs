@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::Instant;
 
@@ -264,6 +264,16 @@ fn image(process: HANDLE) -> io::Result<PathBuf> {
     Ok(OsString::from_wide(&path[..len as usize]).into())
 }
 
+fn adjacent_host(mut client: PathBuf, server: &Path) -> bool {
+    // Compare full native image names, not normalized Path components.
+    ["OpenConsole.exe", "openconsole-cpui.exe"]
+        .into_iter()
+        .any(|name| {
+            client.set_file_name(name);
+            server.as_os_str().eq_ignore_ascii_case(client.as_os_str())
+        })
+}
+
 /// Read the server PID from the kernel for a connected local pipe.
 pub fn server_pid(file: &File) -> io::Result<u32> {
     let mut pid = 0;
@@ -311,15 +321,11 @@ pub fn open_overlapped(
         ));
     }
     let server = verify_peer(pid)?;
-    let expected = image(unsafe { GetCurrentProcess() })?.with_file_name("OpenConsole.exe");
-    let actual = image(server.as_raw_handle())?;
-    if !actual
-        .as_os_str()
-        .eq_ignore_ascii_case(expected.as_os_str())
-    {
+    let client_image = image(unsafe { GetCurrentProcess() })?;
+    if !adjacent_host(client_image, &image(server.as_raw_handle())?) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "pipe server is not the adjacent OpenConsole.exe",
+            "pipe server is not an adjacent OpenConsole.exe or openconsole-cpui.exe",
         ));
     }
     if let Some(key) = session.key {
@@ -522,6 +528,35 @@ impl Listener {
         unsafe {
             CancelIoEx(self.file.as_raw_handle(), null());
             DisconnectNamedPipe(self.file.as_raw_handle());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_adjacent_host_images_are_trusted() {
+        let trusted = |server: &str| {
+            adjacent_host(
+                PathBuf::from(r"\Device\HarddiskVolume3\bin\conview.exe"),
+                Path::new(server),
+            )
+        };
+        assert!(trusted(r"\Device\HarddiskVolume3\bin\OpenConsole.exe"));
+        assert!(trusted(r"\Device\HarddiskVolume3\BIN\OpenConsole-CPUI.EXE"));
+        for other in [
+            r"\Device\HarddiskVolume4\bin\openconsole-cpui.exe",
+            r"\Device\HarddiskVolume3\bin2\OpenConsole.exe",
+            r"\Device\HarddiskVolume3\bin\sub\openconsole-cpui.exe",
+            r"\Device\HarddiskVolume3\bin\.\OpenConsole.exe",
+            r"\Device\HarddiskVolume3\bin\fake-openconsole-cpui.exe",
+            r"\Device\HarddiskVolume3\bin\openconsole-cpui.exe.bak",
+            r"\Device\HarddiskVolume3\bin\openconsole-cpui.exe:stream",
+            r"openconsole-cpui.exe",
+        ] {
+            assert!(!trusted(other), "{other}");
         }
     }
 }

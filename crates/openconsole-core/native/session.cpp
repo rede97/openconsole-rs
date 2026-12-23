@@ -194,12 +194,14 @@ bool reconsole::streaming() noexcept
 
 void reconsole::commit() noexcept
 {
-    if (historyEnabled)
+    if (trackRows)
     {
-        record();
+        record(activity, reportedProgress());
     }
+    if (local)
+        return;
     publish(false);
-    if (historyEnabled && (phase == Phase::Live || phase == Phase::Preview))
+    if (trackRows && (phase == Phase::Live || phase == Phase::Preview))
     {
         rc_history_boundary();
     }
@@ -226,10 +228,15 @@ void reconsole::output(const std::string_view bytes) noexcept
 
 void reconsole::finish() noexcept
 {
+    if (local)
+    {
+        record(activity, reportedProgress(), true);
+        return;
+    }
     if (input)
     {
         publish(true);
-        if (historyEnabled)
+        if (trackRows)
         {
             rc_history_boundary();
         }
@@ -277,7 +284,7 @@ CATCH_RETURN()
 static HRESULT resizeLocked(int cols, int rows)
 {
     auto& console = ServiceLocator::LocateGlobals().getConsoleInformation();
-    RETURN_HR_IF(E_PENDING, WI_IsFlagClear(console.Flags, CONSOLE_INITIALIZED));
+    RETURN_HR_IF(E_PENDING, WI_IsFlagClear(console.Flags, CONSOLE_INITIALIZED) || !console.HasActiveOutputBuffer());
     const auto size = console.GetActiveOutputBuffer().GetViewport().Dimensions();
     if (size.width != cols || size.height != rows)
     {
@@ -317,6 +324,14 @@ extern "C" HRESULT rc_input(const char* data, size_t size) noexcept
 try
 {
     const ConsoleLock lock;
+    if (reconsole::local)
+    {
+        const auto& console = ServiceLocator::LocateGlobals().getConsoleInformation();
+        RETURN_HR_IF(E_PENDING, WI_IsFlagClear(console.Flags, CONSOLE_INITIALIZED) ||
+                     !console.HasActiveOutputBuffer() || !console.GetActiveInputBuffer());
+        if (!input)
+            input = std::make_unique<Input>();
+    }
     RETURN_HR_IF(E_HANDLE, !input);
     RETURN_IF_FAILED(til::u8u16({ data, size }, input->text, input->decoder));
     if (!input->text.empty())

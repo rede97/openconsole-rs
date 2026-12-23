@@ -2,7 +2,7 @@
 
 A Windows Rust SDK for [openconsole-rs](https://github.com/rede97/openconsole-rs) local sessions. No native host build, GUI, CLI subprocess or network listener.
 
-Place the matching `OpenConsole.exe` next to your application in a trusted directory. Start a session from `cmd.exe` with `OpenConsole.exe --persistent work -- cmd.exe /d /q`.
+Place the matching `OpenConsole.exe` or `openconsole-cpui.exe` next to your application in a trusted directory. Start a session from `cmd.exe` with `OpenConsole.exe --persistent work -- cmd.exe /d /q`. Only those two adjacent image names are accepted.
 
 ```rust,no_run
 use openconsole_rs_protocol::Client;

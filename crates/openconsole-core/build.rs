@@ -60,6 +60,19 @@ fn overlays(src: &Path, out: &Path) {
                 "return S_OK;",
                 "",
             ),
+            // An inherited local server can already have a client waiting
+            // when the IO thread starts. Initialize VT and glyph measurement
+            // first; unlike ConPTY there is no external signal thread.
+            (
+                "const auto hThread = CreateThread(nullptr, 0, ConsoleIoThread, connectMessage, 0, nullptr);",
+                "",
+                "if (reconsole::local) { RETURN_IF_FAILED(g.getConsoleInformation().GetVtIo()->Initialize(args)); }\n    const auto hThread = CreateThread(nullptr, 0, ConsoleIoThread, connectMessage, 0, nullptr);",
+            ),
+            (
+                "RETURN_IF_FAILED(gci.GetVtIo()->Initialize(args));",
+                "",
+                "if (!reconsole::local) { RETURN_IF_FAILED(gci.GetVtIo()->Initialize(args)); }",
+            ),
             (
                 "// No matter what, create a renderer.",
                 "auto Status = SetUpConsole",
@@ -124,20 +137,25 @@ fn overlays(src: &Path, out: &Path) {
             ),
         ],
     );
-    // Persistent sessions use the VT state machine without inheriting a
-    // terminal's handles. The Rust entry point has already validated NAME.
+    // Both standalone modes use the native VT state machine, without
+    // inheriting the launching terminal's streams or creating a renderer.
     project(
         "host/ConsoleArguments.cpp",
         &[
             (
                 "for (auto i = 1; i < argc; ++i)",
                 "",
-                "if (reconsole::persistent) { _headless = true; _width = 120; _height = 30; }\n    for (auto i = reconsole::firstConsoleArg; i < argc; ++i)",
+                "if (reconsole::standalone) { _headless = true; _width = 120; _height = 30; }\n    for (auto i = reconsole::firstConsoleArg; i < argc; ++i)",
+            ),
+            (
+                "auto arg = args[i];",
+                "",
+                "auto arg = args[i];\n        RETURN_HR_IF(E_INVALIDARG, reconsole::local && arg == HEADLESS_ARG);",
             ),
             (
                 "return IsValidHandle(_vtInHandle) ||",
                 "",
-                "return reconsole::persistent || IsValidHandle(_vtInHandle) ||",
+                "return reconsole::standalone || IsValidHandle(_vtInHandle) ||",
             ),
         ],
     );
@@ -162,12 +180,12 @@ fn overlays(src: &Path, out: &Path) {
             (
                 "// No point in calling WriteFile",
                 "",
-                "if (reconsole::persistent) { reconsole::output(_front); return; }\n    // No point in calling WriteFile",
+                "if (reconsole::standalone) { reconsole::output(_front); return; }\n    // No point in calling WriteFile",
             ),
             (
                 "// The reverse of what we did in StartIfNeeded.",
                 "",
-                "if (reconsole::persistent) { reconsole::finish(); return; }\n    // The reverse of what we did in StartIfNeeded.",
+                "if (reconsole::standalone) { reconsole::finish(); return; }\n    // The reverse of what we did in StartIfNeeded.",
             ),
         ],
     );
@@ -184,7 +202,7 @@ fn overlays(src: &Path, out: &Path) {
                 "}",
                 r#"void ConhostInternalGetSet::SetTaskbarProgress(const DispatchTypes::TaskbarState state, const size_t progress)
 {
-    if (reconsole::persistent)
+    if (reconsole::standalone)
     {
         reconsole::setActivity(static_cast<reconsole::Activity>(state), static_cast<uint8_t>(progress));
     }
@@ -197,20 +215,27 @@ fn overlays(src: &Path, out: &Path) {
     project(
         "terminal/adapter/adaptDispatch.cpp",
         &[
+            // ED 3 is meaningful even when the native viewport fills the
+            // entire buffer and TextBuffer::ClearScrollback has nothing to do.
+            (
+                "page.Buffer().ClearScrollback(page.Top(), page.Height());",
+                "",
+                "page.Buffer().ClearScrollback(page.Top(), page.Height());\n    if (reconsole::trackRows) { reconsole::clearScrollback(page.Buffer()); }",
+            ),
             (
                 "// If in the alt buffer, switch back to main before doing anything else.",
                 "",
-                "if (reconsole::persistent) { reconsole::resetActivity(); }\n    // If in the alt buffer, switch back to main before doing anything else.",
+                "if (reconsole::standalone) { reconsole::resetActivity(); }\n    // If in the alt buffer, switch back to main before doing anything else.",
             ),
             (
                 "_pages.ActivePage().Buffer().StartOutput();",
                 "",
-                "if (reconsole::persistent) { reconsole::commandStarted(); }\n            _pages.ActivePage().Buffer().StartOutput();",
+                "if (reconsole::standalone) { reconsole::commandStarted(); }\n            _pages.ActivePage().Buffer().StartOutput();",
             ),
             (
                 "_pages.ActivePage().Buffer().EndCurrentCommand(error);",
                 "",
-                "if (reconsole::persistent) { reconsole::commandFinished(error); }\n            _pages.ActivePage().Buffer().EndCurrentCommand(error);",
+                "if (reconsole::standalone) { reconsole::commandFinished(error); }\n            _pages.ActivePage().Buffer().EndCurrentCommand(error);",
             ),
         ],
     );
@@ -221,12 +246,12 @@ fn overlays(src: &Path, out: &Path) {
             (
                 "stateMachine.ProcessString(str);",
                 "",
-                "stateMachine.ProcessString(str);\n    if (reconsole::persistent) { reconsole::recordVt(str); }",
+                "stateMachine.ProcessString(str);\n    if (reconsole::standalone) { reconsole::recordVt(str); }",
             ),
             (
                 "write(offset, injection.offset);",
                 "",
-                "if (reconsole::persistent) { break; }\n            write(offset, injection.offset);",
+                "if (reconsole::standalone) { break; }\n            write(offset, injection.offset);",
             ),
         ],
     );
@@ -239,7 +264,7 @@ fn overlays(src: &Path, out: &Path) {
             "_parserMode.set(Mode::AcceptC1, _isEngineForInput);",
             "",
             r#"_parserMode.set(Mode::AcceptC1, _isEngineForInput);
-    if (reconsole::persistent && !_isEngineForInput)
+    if (reconsole::standalone && !_isEngineForInput)
     {
         reconsole::atGround = [](const StateMachine& parser) noexcept {
             return parser._state == VTStates::Ground;
@@ -254,7 +279,7 @@ fn overlays(src: &Path, out: &Path) {
         &[(
             "ProcessCtrlEvents();",
             "",
-            "if (reconsole::persistent) { reconsole::commit(); }\n        ProcessCtrlEvents();",
+            "if (reconsole::standalone) { reconsole::commit(); }\n        ProcessCtrlEvents();",
         )],
     );
     // DECRST 1049 can restore the cursor onto the padding cell before a
@@ -266,31 +291,63 @@ fn overlays(src: &Path, out: &Path) {
             (
                 "_lastMutationId++;",
                 "",
-                "if (reconsole::historyEnabled) { reconsole::dirty(*this, index); }\n    _lastMutationId++;",
+                "if (reconsole::trackRows) { reconsole::dirty(*this, index); }\n    _lastMutationId++;",
             ),
             (
                 "GetMutableRowByOffset(0).Reset(fillAttributes);",
                 "",
-                "if (reconsole::historyEnabled) { reconsole::scrolling(*this); }\n    GetMutableRowByOffset(0).Reset(fillAttributes);",
+                "if (reconsole::trackRows) { reconsole::scrolling(*this); }\n    GetMutableRowByOffset(0).Reset(fillAttributes);",
             ),
             (
                 "size = std::max(0, size);",
                 "",
-                "size = std::max(0, size);\n    if (reconsole::historyEnabled) { reconsole::scrollRows(*this, firstRow, size, delta); }",
+                "size = std::max(0, size);\n    if (reconsole::trackRows) { reconsole::scrollRows(*this, firstRow, size, delta); }",
             ),
             (
                 "oldRowLimit = std::max(oldRowLimit, oldCursorPos.x + 1);",
                 "",
-                r#"if (!reconsole::persistent || !oldRow.WasWrapForced() || !oldRow.WasDoubleBytePadded())
+                r#"if (!reconsole::standalone || !oldRow.WasWrapForced() || !oldRow.WasDoubleBytePadded())
             {
                 oldRowLimit = std::max(oldRowLimit, oldCursorPos.x + 1);
             }"#,
             ),
         ],
     );
-    for file in [
-        "host/_output.cpp",
+    // Upstream recognizes the Win32 shell clear operations only when it
+    // has a VT writer. Local displays and detached recorders have no writer,
+    // but need the same CUP + ED 2 + ED 3 semantics. Keep ordinary writes
+    // and partial fills on their normal paths.
+    project(
         "host/getset.cpp",
+        &[
+            (
+                "if (writer)",
+                "// GH#3126",
+                "if (writer || reconsole::trackRows)\n        {\n            ",
+            ),
+            (
+                "WriteClearScreen(context);",
+                "const auto clipViewport = clip ?",
+                "WriteClearScreen(context);\n                if (writer) writer.Submit();\n                return S_OK;\n            }\n        }\n\n        if (writer)\n        {\n            ",
+            ),
+        ],
+    );
+    project(
+        "host/_output.cpp",
+        &[
+            (
+                "if (auto writer = gci.GetVtWriterForBuffer(&OutContext))",
+                "",
+                "if (auto writer = gci.GetVtWriterForBuffer(&OutContext); writer || reconsole::trackRows)",
+            ),
+            (
+                "WriteClearScreen(OutContext);",
+                "cellsModified = lengthToWrite;",
+                "WriteClearScreen(OutContext);\n                    if (writer) writer.Submit();\n                    ",
+            ),
+        ],
+    );
+    for file in [
         "host/screenInfo.cpp",
         "host/selection.cpp",
         "terminal/adapter/PageManager.cpp",

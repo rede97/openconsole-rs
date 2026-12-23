@@ -11,15 +11,17 @@ namespace reconsole
 {
     // Set exactly once before the first ConDrv worker is created. All other
     // session state (including the snapshot/live boundary) uses LockConsole.
-    inline bool persistent = false;
-    inline bool historyEnabled = false;
+    inline bool standalone = false; // Persistent or local; no inherited VT handles.
+    inline bool local = false;
+    inline bool trackRows = false;
+    void initializeDisplay();
     void dirty(const TextBuffer& buffer, int row) noexcept;
     void scrolling(const TextBuffer& buffer) noexcept;
+    void clearScrollback(const TextBuffer& buffer) noexcept;
     void scrollRows(const TextBuffer& buffer, int firstRow, int size, int delta) noexcept;
-    void record() noexcept;
     inline int firstConsoleArg = 1;
     bool streaming() noexcept;
-    inline bool forwarding() noexcept { return !persistent || streaming(); }
+    inline bool forwarding() noexcept { return !standalone || streaming(); }
     // Bound by the upstream output parser constructor. Query the active
     // instance, not the last parser that happened to consume a string.
     using Parser = Microsoft::Console::VirtualTerminal::StateMachine;
@@ -36,6 +38,7 @@ namespace reconsole
         Failed = 6,
         Finished = 7,
     };
+    void record(Activity activity, uint8_t percent, bool closing = false) noexcept;
     void setActivity(Activity kind, uint8_t percent = 0) noexcept;
     void resetActivity() noexcept;
     void commandStarted() noexcept;

@@ -3,6 +3,7 @@
 #include "interactivity/inc/ServiceLocator.hpp"
 #include "types/inc/utils.hpp"
 #include "session.h"
+#include <bit>
 #include <til/hash.h>
 
 // Matches StyleRun in events.rs. Use UTF-8 offsets rather than cell indices:
@@ -22,6 +23,26 @@ extern "C" void rc_history_resize(int cols, int rows) noexcept;
 extern "C" bool rc_history_checkpoint() noexcept;
 extern "C" void rc_history_frame(const char* data, size_t len, int cols, int rows, bool snapshot) noexcept;
 extern "C" void rc_history_gap() noexcept;
+extern "C" void rc_clear_scrollback() noexcept;
+
+// Matches Frame in events.rs. Never retain a pointer into the native buffer.
+struct DisplayFrame
+{
+    uint16_t cols;
+    uint16_t rows;
+    uint16_t x;
+    uint16_t y;
+    uint8_t cursor;
+    uint32_t modes;
+    reconsole::Activity activity;
+    uint8_t percent;
+
+    bool operator==(const DisplayFrame&) const = default;
+};
+static_assert(sizeof(DisplayFrame) == 20);
+
+extern "C" void rc_display_line(int index, const char* data, size_t len, bool wrapped, const HistoryRun* runs, size_t count) noexcept;
+extern "C" void rc_present(const DisplayFrame* frame) noexcept;
 
 namespace
 {
@@ -159,6 +180,8 @@ namespace
                     const auto& row = buffer.GetRowByOffset(top + i);
                     til::hasher hash;
                     hash.write(row.GetLineRendition()).write(row.GetText());
+                    if (reconsole::local)
+                        hash.write(row.WasWrapForced()).write(row.WasDoubleBytePadded());
                     for (const auto& run : row.Attributes().runs())
                     {
                         hash.write(run.length).write(static_cast<const void*>(&run.value), sizeof(run.value));
@@ -279,6 +302,52 @@ namespace
         if (cursor.visible) out += "\x1b[?25h";
     }
 
+    bool win32_mouse(const CONSOLE_INFORMATION& console)
+    {
+        const auto input = console.GetActiveInputBuffer();
+        return !input->GetTerminalInput().IsTrackingMouseInput() &&
+               WI_IsFlagSet(input->InputMode, ENABLE_MOUSE_INPUT) && WI_IsFlagClear(console.Flags, CONSOLE_QUICK_EDIT_MODE);
+    }
+
+    DisplayFrame display_frame(const CONSOLE_INFORMATION& console, const SCREEN_INFORMATION& screen,
+                               til::size size, int top, reconsole::Activity activity, uint8_t percent)
+    {
+        using Mode = Microsoft::Console::VirtualTerminal::TerminalInput::Mode;
+        const auto& vt = console.GetActiveInputBuffer()->GetTerminalInput();
+        uint32_t modes = 0;
+        if (&screen != &screen.GetMainBuffer()) modes |= 1u << 0;
+        if (console.GetRenderSettings().GetRenderMode(Microsoft::Console::Render::RenderSettings::Mode::ScreenReversed)) modes |= 1u << 1;
+        if (console.GetBracketedPasteMode()) modes |= 1u << 2;
+        if (vt.GetInputMode(Mode::CursorKey)) modes |= 1u << 3;
+        if (vt.GetInputMode(Mode::Keypad)) modes |= 1u << 4;
+        if (vt.GetInputMode(Mode::BackarrowKey)) modes |= 1u << 5;
+        if (vt.GetInputMode(Mode::FocusEvent)) modes |= 1u << 6;
+        if (win32_mouse(console))
+        {
+            modes |= (1u << 9) | (1u << 10);
+        }
+        else
+        {
+            if (vt.GetInputMode(Mode::DefaultMouseTracking)) modes |= 1u << 7;
+            if (vt.GetInputMode(Mode::ButtonEventMouseTracking)) modes |= 1u << 8;
+            if (vt.GetInputMode(Mode::AnyEventMouseTracking)) modes |= 1u << 9;
+            if (vt.GetInputMode(Mode::SgrMouseEncoding)) modes |= 1u << 10;
+            if (vt.GetInputMode(Mode::Utf8MouseEncoding)) modes |= 1u << 11;
+        }
+        if (vt.GetInputMode(Mode::AlternateScroll)) modes |= 1u << 12;
+
+        const auto& cursor = screen.GetTextBuffer().GetCursor();
+        const auto pos = cursor.GetPosition();
+        const auto type = cursor.GetType();
+        const auto visible = cursor.IsVisible() && pos.y >= top && pos.y < top + size.height;
+        const auto shape = !visible ? 0 : type == CursorType::VerticalBar ? 3 :
+                           (type == CursorType::Underscore || type == CursorType::DoubleUnderscore) ? 2 : 1;
+        return { static_cast<uint16_t>(size.width), static_cast<uint16_t>(size.height),
+                 static_cast<uint16_t>(std::clamp(pos.x, 0, size.width - 1)),
+                 static_cast<uint16_t>(std::clamp(pos.y - top, 0, size.height - 1)),
+                 static_cast<uint8_t>(shape), modes, activity, percent };
+    }
+
     void append_modes(std::string& out, const CONSOLE_INFORMATION& console)
     {
         using Mode = Microsoft::Console::VirtualTerminal::TerminalInput::Mode;
@@ -293,7 +362,7 @@ namespace
         if (!vt.GetInputMode(Mode::AutoRepeat)) out += "\x1b[?8l";
         if (vt.GetInputMode(Mode::FocusEvent)) out += "\x1b[?1004h";
         out += vt.GetInputMode(Mode::AlternateScroll) ? "\x1b[?1007h" : "\x1b[?1007l";
-        if (!vt.IsTrackingMouseInput() && WI_IsFlagSet(input->InputMode, ENABLE_MOUSE_INPUT) && WI_IsFlagClear(console.Flags, CONSOLE_QUICK_EDIT_MODE))
+        if (win32_mouse(console))
         {
             // SetConsoleMode enables SGR all-motion independently of DECSET.
             out += "\x1b[?1003;1006h";
@@ -418,6 +487,7 @@ namespace
         int top = 0;
         Changes changes;
         CursorState cursor{};
+        DisplayFrame frame{};
         std::string modes;
         std::string nextModes;
         std::string line;
@@ -426,13 +496,58 @@ namespace
 
     History history;
 
+    // A single one-shot timer coalesces bursts, including the last write
+    // before an application goes idle. All deadlines belong to LockConsole.
+    wil::unique_threadpool_timer displayTimer;
+    uint64_t nextFrame = 0;
+    uint64_t previewDue = 0;
+    uint64_t scheduled = 0;
+
+    void CALLBACK display_tick(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER) noexcept
+    {
+        auto& console = Microsoft::Console::Interactivity::ServiceLocator::LocateGlobals().getConsoleInformation();
+        console.LockConsole();
+        // Use the raw unlock, not the outermost commit hook a second time.
+        const auto unlock = wil::scope_exit([&] { console.UnlockConsole(); });
+        if (std::exchange(scheduled, 0))
+            reconsole::commit();
+    }
+
+    bool defer_display(bool incomplete) noexcept
+    {
+        const auto now = GetTickCount64();
+        // A stalled parser or unmatched DECSET 2026 must not freeze the
+        // window forever. A preview reads committed cells, not parser input.
+        if (!incomplete)
+            previewDue = 0;
+        else if (!previewDue)
+            previewDue = now + 1000;
+        const auto due = std::max(nextFrame, previewDue);
+        if (now >= due)
+        {
+            previewDue = 0;
+            scheduled = 0;
+            return false;
+        }
+        // A completed update can bring an outstanding timeout forward.
+        if (!scheduled || due < scheduled)
+        {
+            scheduled = due;
+            auto delay = std::bit_cast<FILETIME>(-static_cast<int64_t>(due - now) * 10000);
+            SetThreadpoolTimer(displayTimer.get(), &delay, 0, 0);
+        }
+        return true;
+    }
+
     void gap() noexcept
     {
         history.buffer = nullptr;
-        rc_history_gap();
+        if (!reconsole::local)
+            rc_history_gap();
     }
 
-    void capture_line(const ROW& row)
+    // Negative indices denote lines leaving the main page for scrollback.
+    void capture_line(const ROW& row, int index = -1)
     {
         auto& text = history.line;
         auto& runs = history.runs;
@@ -474,7 +589,10 @@ namespace
             else
                 append_text(text, row.GetText(x, end));
         });
-        rc_history_line(text.data(), text.size(), wrapped, runs.data(), runs.size());
+        if (reconsole::local)
+            rc_display_line(index, text.data(), text.size(), wrapped, runs.data(), runs.size());
+        else
+            rc_history_line(text.data(), text.size(), wrapped, runs.data(), runs.size());
     }
 
     void scroll(const TextBuffer& buffer, int count) noexcept
@@ -515,6 +633,11 @@ namespace
     }
 }
 
+void reconsole::initializeDisplay()
+{
+    displayTimer.reset(THROW_LAST_ERROR_IF_NULL(CreateThreadpoolTimer(display_tick, nullptr, nullptr)));
+}
+
 void reconsole::dirty(const TextBuffer& buffer, int row) noexcept
 {
     // Reflow (including attach's hidden main-page projection) populates
@@ -524,6 +647,21 @@ void reconsole::dirty(const TextBuffer& buffer, int row) noexcept
         history.changes.at(row - history.top).dirty = true;
         history.changes.touched = true;
     }
+}
+
+void reconsole::clearScrollback(const TextBuffer& buffer) noexcept
+{
+    const auto& console = Microsoft::Console::Interactivity::ServiceLocator::LocateGlobals().getConsoleInformation();
+    if (!console.HasActiveOutputBuffer())
+        return;
+    const auto& screen = console.GetActiveOutputBuffer();
+    if (&screen != &screen.GetMainBuffer() || &buffer != &screen.GetTextBuffer())
+        return;
+
+    // ED 3 changes no visible cells. Force the next safe point to publish
+    // even if the cursor, grid and every row fingerprint are unchanged.
+    history.buffer = nullptr;
+    rc_clear_scrollback();
 }
 
 void reconsole::scrolling(const TextBuffer& buffer) noexcept
@@ -539,33 +677,37 @@ void reconsole::scrollRows(const TextBuffer& buffer, int firstRow, int size, int
         scroll(buffer, firstRow);
 }
 
-void reconsole::record() noexcept
+void reconsole::record(Activity activity, uint8_t percent, bool closing) noexcept
 try
 {
     const auto& console = Microsoft::Console::Interactivity::ServiceLocator::LocateGlobals().getConsoleInformation();
-    if (WI_IsFlagClear(console.Flags, CONSOLE_INITIALIZED) || !console.HasActiveOutputBuffer() || !atGround)
+    if (WI_IsFlagClear(console.Flags, CONSOLE_INITIALIZED) || !console.HasActiveOutputBuffer() ||
+        !console.GetActiveInputBuffer() || !atGround)
         return;
     const auto& screen = console.GetActiveOutputBuffer();
     const auto page = screen.GetVtPageArea();
     const auto size = page.Dimensions();
+    if (size.width <= 0 || size.height <= 0)
+        return;
     if (history.grid != size)
     {
         // Keep distinct committed resizes in order even while a frame is
         // synchronized or the VT parser is waiting for a suffix.
-        if (history.grid.height)
+        if (!local && history.grid.height)
             rc_history_resize(size.width, size.height);
         history.grid = size;
         history.buffer = nullptr;
     }
-    if (!atGround(screen.GetStateMachine()) || console.GetRenderSettings().GetRenderMode(
-            Microsoft::Console::Render::RenderSettings::Mode::SynchronizedOutput))
+    const auto incomplete = !atGround(screen.GetStateMachine()) || console.GetRenderSettings().GetRenderMode(
+        Microsoft::Console::Render::RenderSettings::Mode::SynchronizedOutput);
+    if (local ? (!closing && defer_display(incomplete)) : incomplete)
         return;
 
     const auto& buffer = screen.GetTextBuffer();
     // TextBuffer seeds each instance's mutation counter 2^32 apart. This
     // detects even a replacement alt page allocated at the same address.
     const auto generation = buffer.GetLastMutationId() >> 32;
-    const auto checkpoint = rc_history_checkpoint();
+    const auto checkpoint = !local && rc_history_checkpoint();
     const auto reset = checkpoint || history.buffer != &buffer || history.generation != generation || history.top != page.Top();
     auto& changes = history.changes;
     if (reset)
@@ -575,6 +717,26 @@ try
         changes.scrolled = 0;
     }
     const auto changed = changes.update(buffer, page.Top(), reset);
+    history.buffer = &buffer;
+    history.generation = generation;
+    history.top = page.Top();
+    if (local)
+    {
+        const auto frame = display_frame(console, screen, size, page.Top(), activity, percent);
+        if (!reset && !changed && frame == history.frame)
+            return;
+
+        for (auto i = 0; i < size.height; ++i)
+        {
+            capture_line(buffer.GetRowByOffset(page.Top() + i), i);
+            changes.at(i).dirty = false;
+        }
+        changes.scrolled = 0;
+        history.frame = frame;
+        rc_present(&frame);
+        nextFrame = GetTickCount64() + 8;
+        return;
+    }
     const auto cursor = cursor_state(screen);
     history.nextModes.clear();
     append_modes(history.nextModes, console);
@@ -597,9 +759,6 @@ try
             vt += history.nextModes;
         }
     }
-    history.buffer = &buffer;
-    history.generation = generation;
-    history.top = page.Top();
     history.cursor = cursor;
     history.modes.swap(history.nextModes);
     changes.scrolled = 0;

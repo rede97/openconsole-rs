@@ -1,13 +1,14 @@
 //! Process-wide Windows console runtime. No pipe, authentication, UI or storage policy.
 //!
-//! Use [`run_headless`] for an inherited ConPTY or [`run_persistent`] for a
-//! dedicated host process. ConDrv owns the process lifetime after startup.
+//! Use [`run_headless`] for an inherited ConPTY, [`run_persistent`] for a
+//! dedicated host, or [`run_local`] for an in-process display. ConDrv owns
+//! the process lifetime after startup.
 //! Do not embed multiple consoles in one process or return from `main`.
 
 mod events;
 mod snapshot;
 
-pub use events::{History, Output, Style, StyleRun};
+pub use events::{Display, Frame, History, Output, Style, StyleRun};
 pub use snapshot::Screen;
 use std::convert::Infallible;
 use std::ffi::c_void;
@@ -23,12 +24,13 @@ unsafe extern "system" {
     fn ExitThread(code: u32) -> !;
 }
 unsafe extern "C" {
-    fn start_headless_console(
+    fn start_console(
         command: *const u16,
         input: Handle,
         output: Handle,
         first_console_arg: i32,
         history_enabled: bool,
+        local: bool,
     ) -> i32;
     fn rc_status(status: *mut Status) -> i32;
     fn rc_resize(cols: i32, rows: i32) -> i32;
@@ -107,7 +109,7 @@ impl Status {
 }
 
 /// The process's single native console. Its methods take the console lock;
-/// never call them inside an output or history callback.
+/// never call them inside an output, history or display callback.
 pub struct Console {
     attached: AtomicBool,
 }
@@ -124,22 +126,29 @@ fn check(hr: i32) -> io::Result<()> {
     }
 }
 
-fn start(first: i32, callbacks: Option<events::Callbacks>) -> i32 {
-    let persistent = callbacks.is_some();
-    let history = callbacks.as_ref().is_some_and(|c| c.history.is_some());
+fn start(first: i32, callbacks: events::Callbacks) -> i32 {
+    let inherited = matches!(callbacks, events::Callbacks::Headless);
+    let local = matches!(callbacks, events::Callbacks::Local(_));
+    let history = matches!(callbacks, events::Callbacks::Persistent(_, Some(_)));
     events::install(callbacks);
     // The process command line and the callbacks live until process exit.
-    // Persistent hosts must not inherit the launching terminal's streams.
+    // Standalone hosts must not inherit the launching terminal's streams.
     unsafe {
         let handle = |n: i32| {
-            if persistent {
-                std::ptr::null_mut()
-            } else {
+            if inherited {
                 GetStdHandle(n as u32)
+            } else {
+                std::ptr::null_mut()
             }
         };
-        let hr =
-            start_headless_console(GetCommandLineW(), handle(-10), handle(-11), first, history);
+        let hr = start_console(
+            GetCommandLineW(),
+            handle(-10),
+            handle(-11),
+            first,
+            history,
+            local,
+        );
         if hr < 0 {
             process::exit(hr);
         }
@@ -150,7 +159,7 @@ fn start(first: i32, callbacks: Option<events::Callbacks>) -> i32 {
 
 /// Run the ordinary `--headless` command line. Call once from `main`.
 pub fn run_headless() -> ! {
-    let hr = start(1, None);
+    let hr = start(1, events::Callbacks::Headless);
     // Returning from main would kill the ConDrv worker and its clients.
     unsafe { ExitThread(hr as u32) }
 }
@@ -171,9 +180,21 @@ pub fn run_persistent(
     );
     start(
         first_console_arg,
-        Some(events::Callbacks { output, history }),
+        events::Callbacks::Persistent(output, history),
     );
     match serve(&CONSOLE) {}
+}
+
+/// Launch the native command line (default: cmd.exe) with an in-process display.
+/// Call once from `main`. `run` owns the calling thread and must not return.
+/// Display callbacks can begin before `run`; console methods can report
+/// E_PENDING until the first client has initialized the console.
+pub fn run_local(
+    display: &'static dyn Display,
+    run: impl FnOnce(&'static Console) -> Infallible,
+) -> ! {
+    start(1, events::Callbacks::Local(display));
+    match run(&CONSOLE) {}
 }
 
 impl Console {
@@ -204,9 +225,21 @@ impl Console {
         check(unsafe { rc_resize(cols, rows) })
     }
 
-    /// Acquire the only input seat. The initial resize and snapshot request
+    /// Feed UTF-8 VT input to the display's console, without attaching.
+    /// Partial sequences are buffered. Only available with [`run_local`].
+    pub fn local_input(&self, bytes: &[u8]) -> io::Result<()> {
+        if !events::is_local() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        check(unsafe { rc_input(bytes.as_ptr(), bytes.len()) })
+    }
+
+    /// Acquire a persistent host's only input seat. The initial resize and snapshot request
     /// are committed under one lock. Drop the returned guard to detach.
     pub fn attach(&self, size: Option<(i32, i32)>) -> io::Result<Attachment<'_>> {
+        if events::is_local() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         if let Some((cols, rows)) = size {
             validate(cols, rows)?;
         }

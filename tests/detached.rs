@@ -460,6 +460,30 @@ impl Drop for View {
 }
 
 #[test]
+fn standalone_shell_has_a_usable_terminal_type() {
+    for (inherited, expected) in [
+        (Some("dumb"), "xterm-256color"),
+        (None, "xterm-256color"),
+        (Some("vt100"), "vt100"),
+    ] {
+        let session = Session {
+            name: format!("term-{:016x}", getrandom::u64().unwrap()),
+            namespace: None,
+            key: None,
+        };
+        let mut start = session.command("start");
+        match inherited {
+            Some(value) => start.env("TERM", value),
+            None => start.env_remove("TERM"),
+        };
+        success(start.args(["--", "cmd.exe", "/d", "/q", "/k", "set", "TERM"]));
+        let mut view = View::attach(&session);
+        view.expect(&format!("TERM={expected}"));
+        view.detach(&session);
+    }
+}
+
+#[test]
 fn reconnect_same_process() {
     let session = Session {
         name: format!("probe-{}", std::process::id()),

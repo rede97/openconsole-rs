@@ -125,7 +125,9 @@ fn producer() {
             "five\r\nsix\r\nseven\r\neight\r\nnine"
         ),
         "\r\nten\r\neleven",
-        "\x1b[?1049h\x1b[Halternate\r\nalt\r\nalt\r\nalt\r\nalt\r\nDONE",
+        "\x1b[?1049h\x1b[Halternate\r\nalt\r\nalt\r\nalt\r\nalt\r\n\x1b[3JDONE",
+        "\x1b[?1049l\x1b[H\x1b[2JNEW",
+        "\x1b[3J",
     ]);
 }
 
@@ -407,5 +409,20 @@ fn paged_scrollback_tracks_the_real_snapshot() {
         assert_eq!(peer.page(id, generation, end)["lines"][0]["text"], "three");
         assert_eq!(peer.page(id, generation, new[3])["lines"][1]["text"], "six");
     }
+    advance.signal();
+    ready.wait();
+    let (_, erased) = until_mark(&stream, "NEW");
+    assert!(erased[2] < erased[3], "ED 2 must preserve history");
+    advance.signal();
+    ready.wait();
+    let (_, cleared) = until_mark(&stream, "\x1b[3J");
+    assert_eq!(cleared[2], cleared[3]);
+    assert_eq!(cleared[3], erased[3]);
+    assert!(
+        peer.page(id, generation, erased[3])["lines"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     advance.signal();
 }

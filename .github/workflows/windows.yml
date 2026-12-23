@@ -50,7 +50,7 @@ jobs:
       - name: Test session state and reattachment
         run: |
           MSYS2_ARG_CONV_EXCL='*' cargo run --release --locked -p openconsole-rs-core --example capture -- --capture -- cmd.exe /d /q
-          cargo test --release --locked --bin OpenConsole history::
+          cargo test --release --locked -p openconsole-rs-host --lib history::
           cargo test --release --locked --test detached
       - name: Verify signed Microsoft ConPTY, probe the host and package
         run: bash tools/package.sh ${{ matrix.arch }}

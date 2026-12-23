@@ -199,6 +199,8 @@ struct Store {
     segments: VecDeque<IndexedSegment>,
     sequence: u64,
     generation_start: u64,
+    // First event following the latest ED 3 in this uncommitted group.
+    clear_at: Option<usize>,
     next_line_id: u64,
     pending: Vec<Event>,
     styles: StyleEncoder,
@@ -216,6 +218,7 @@ impl Store {
             segments: VecDeque::new(),
             sequence: 0,
             generation_start: 0,
+            clear_at: None,
             next_line_id: 0,
             pending: Vec::new(),
             styles: StyleEncoder::default(),
@@ -235,7 +238,12 @@ impl Store {
         self.stats.pending_bytes = 0;
         self.stats.gaps += 1;
         self.generation_start = self.next_line_id;
+        self.clear_at = None;
         self.need_snapshot = true;
+    }
+
+    fn clear_scrollback(&mut self) {
+        self.clear_at = Some(self.pending.len());
     }
 
     fn record(&mut self, kind: Kind, data: &str) {
@@ -252,7 +260,7 @@ impl Store {
         let new_segment = snapshot || matches!(first, Some(Kind::Snapshot(..)));
         let delta = matches!(kind, Kind::Delta(..));
         let has_updates = self.pending.len() > usize::from(new_segment);
-        if delta && data.is_empty() && !has_updates {
+        if delta && data.is_empty() && !has_updates && self.clear_at.is_none() {
             return;
         }
 
@@ -323,7 +331,13 @@ impl Store {
         let tail = self.segments.back_mut().unwrap();
         let segment = Arc::make_mut(&mut tail.segment);
         self.styles.publish(&mut segment.palette);
+        let clear_at = self.clear_at.take();
         for (event, entry) in group.iter().enumerate() {
+            if clear_at == Some(event) {
+                // ED 3 limits navigation, not the opt-in timeline export.
+                // Keep line IDs monotonic so late pages cannot resurrect rows.
+                self.generation_start = self.next_line_id;
+            }
             if matches!(entry.kind, Kind::Line(_)) {
                 tail.lines.push(LineIndex {
                     group: segment.groups.len() as u32,
@@ -467,6 +481,10 @@ pub fn info() -> Value {
 pub(crate) struct Recorder;
 
 impl openconsole_rs_core::History for Recorder {
+    fn clear_scrollback(&self) {
+        store().unwrap().clear_scrollback();
+    }
+
     fn checkpoint(&self) -> bool {
         store().unwrap().checkpoint()
     }
@@ -831,6 +849,32 @@ mod tests {
             page["lines"][11]["runs"][499],
             json!([499, 0x305, 1, -1, 0])
         );
+    }
+
+    #[test]
+    fn clear_commits_with_its_frame_and_keeps_only_later_rows_navigable() {
+        let mut store = Store::new(1 << 20);
+        store.record(Snapshot(80, 25), "screen");
+        store.record(Line(false), "old");
+        store.record(Delta(80, 25), "");
+        let prior = store.boundary();
+        store.record(Line(false), "before");
+        store.clear_scrollback();
+        store.record(Line(false), "after");
+        assert_eq!(store.boundary(), prior);
+        store.record(Delta(80, 25), "");
+        assert!(store.page(0, 1, 128).lines.is_empty());
+        assert_eq!(
+            page_json(&store.page(0, 3, 128))["lines"],
+            json!([
+                {"line_id":2,"text":"after","wrapped":false}
+            ])
+        );
+        store.clear_scrollback();
+        store.record(Delta(80, 25), "");
+        assert!(store.page(0, 3, 128).lines.is_empty());
+        assert_eq!(store.stats.gaps, 0);
+        assert_eq!(plain(&store.view(None)), "old\nbefore\nafter\n");
     }
 
     #[test]

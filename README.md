@@ -21,6 +21,8 @@ With history enabled, compatible [ConView](https://github.com/rede97/conview) cl
 
 Applications can report progress (`OSC 9;4`) and shell command results (`OSC 133;C` / `D`). ConView restores the last reported state on reconnect even with history off. These are display hints, not proof that a process succeeded.
 
+Local windows and persistent sessions use `TERM=xterm-256color` when the launcher leaves `TERM` unset, empty or `dumb`, so programs such as `clear` can emit terminal commands. Other terminal types and external ConPTY sessions keep their inherited settings.
+
 ## Monitor without attaching
 
 Run `openconsole-cli list` for accessible sessions or `openconsole-cli info work` for one. On supporting hosts, `telemetry` reports application progress/errors, the latest shell command state and exit code, and VT output bytes per second. No viewer or history recording is required. A quiet terminal may still be computing; older hosts omit `telemetry`.
@@ -42,7 +44,7 @@ For a custom host, use the Core crate from this checkout with the static MSVC ru
 cargo run --release -p openconsole-rs-core --example capture -- --capture -- cmd.exe /d /q
 ```
 
-Core supports one console per process. Output callbacks run under the console lock: enqueue work and render later. The current screen API exposes text and cursor state, not a GUI renderer.
+Core supports one console per process. `run_local` exposes committed styled rows, cursor and input modes to an in-process `Display`, without a second VT parser or a pipe. Callbacks run under the console lock: enqueue work and render later. The optional `openconsole-cpui.exe` build lives in [ConView](https://github.com/rede97/conview); the normal `OpenConsole.exe` build remains headless.
 
 ## Build
 
