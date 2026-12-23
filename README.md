@@ -21,6 +21,10 @@ With history enabled, compatible [ConView](https://github.com/rede97/conview) cl
 
 Applications can report progress (`OSC 9;4`) and shell command results (`OSC 133;C` / `D`). ConView restores the last reported state on reconnect even with history off. These are display hints, not proof that a process succeeded.
 
+## Monitor without attaching
+
+Run `openconsole-cli list` for accessible sessions or `openconsole-cli info work` for one. On supporting hosts, `telemetry` reports application progress/errors, the latest shell command state and exit code, and VT output bytes per second. No viewer or history recording is required. A quiet terminal may still be computing; older hosts omit `telemetry`.
+
 ## ConPTY compatibility
 
 Keep `OpenConsole.exe` next to the bundled `conpty.dll` in your application's directory. Standard `--headless` sessions do not persist. Never replace Windows system files.

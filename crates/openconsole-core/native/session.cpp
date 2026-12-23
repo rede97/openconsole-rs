@@ -50,11 +50,30 @@ namespace
     // indeterminate progress for a subsequent pause/error without a value.
     reconsole::Activity activity = reconsole::Activity::Idle;
     uint8_t progress = 0;
+    enum class Command : uint8_t { Unknown, Running, Succeeded, Failed, Finished };
+    Command command = Command::Unknown;
+    uint32_t exitCode = 0;
+
+    // All updates and reads take place under the existing console lock.
+    // Bucket tags make expiration independent of polling frequency.
+    constexpr uint64_t bucketMs = 50;
+    struct Bucket
+    {
+        uint64_t tick;
+        uint64_t bytes;
+    };
+    std::array<Bucket, 1000 / bucketMs> traffic{};
+    uint64_t totalBytes = 0;
+    uint64_t lastOutput = 0;
+
+    uint8_t reportedProgress() noexcept
+    {
+        return activity == reconsole::Activity::Indeterminate ? uint8_t{ 0 } : progress;
+    }
 
     bool publishActivity(bool initial) noexcept
     {
-        const auto value = activity == reconsole::Activity::Indeterminate ? uint8_t{ 0 } : progress;
-        return rc_activity(static_cast<uint8_t>(activity), value, initial);
+        return rc_activity(static_cast<uint8_t>(activity), reportedProgress(), initial);
     }
 
     // Called under the outermost console lock, never from inside the parser.
@@ -129,12 +148,43 @@ void reconsole::setActivity(Activity kind, uint8_t percent) noexcept
     }
 }
 
+void reconsole::resetActivity() noexcept
+{
+    command = Command::Unknown;
+    setActivity(Activity::Idle);
+}
+
 void reconsole::commandStarted() noexcept
 {
+    command = Command::Running;
     if (activity >= Activity::Succeeded)
     {
         setActivity(Activity::Idle);
     }
+}
+
+void reconsole::commandFinished(std::optional<unsigned int> code) noexcept
+{
+    exitCode = code.value_or(0);
+    command = !code ? Command::Finished : (exitCode ? Command::Failed : Command::Succeeded);
+    setActivity(!code ? Activity::Finished : (exitCode ? Activity::Failed : Activity::Succeeded));
+}
+
+void reconsole::recordVt(const std::wstring_view text) noexcept
+{
+    if (text.empty())
+        return;
+    // Query encoded length only. Do not create a second VT stream while detached.
+    const auto length = WideCharToMultiByte(CP_UTF8, 0, text.data(), gsl::narrow_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    if (length <= 0)
+        return;
+    lastOutput = GetTickCount64();
+    const auto tick = lastOutput / bucketMs;
+    auto& bucket = traffic[tick % traffic.size()];
+    if (bucket.tick != tick)
+        bucket = { tick, 0 };
+    bucket.bytes += static_cast<uint64_t>(length);
+    totalBytes += static_cast<uint64_t>(length);
 }
 
 bool reconsole::streaming() noexcept
@@ -187,15 +237,39 @@ void reconsole::finish() noexcept
     }
 }
 
-extern "C" HRESULT rc_size(int* cols, int* rows) noexcept
+// Matches Status in the Rust core. No text, VT buffer or process enumeration.
+struct ConsoleStatus
+{
+    uint64_t total;
+    uint64_t rate;
+    uint64_t ageMs;
+    int cols;
+    int rows;
+    uint32_t code;
+    reconsole::Activity kind;
+    uint8_t percent;
+    Command commandState;
+};
+static_assert(sizeof(ConsoleStatus) == 40);
+
+extern "C" HRESULT rc_status(ConsoleStatus* result) noexcept
 try
 {
-    const ConsoleLock lock;
     auto& console = ServiceLocator::LocateGlobals().getConsoleInformation();
-    RETURN_HR_IF(E_PENDING, WI_IsFlagClear(console.Flags, CONSOLE_INITIALIZED));
+    // A status read must not trigger the outermost unlock's commit hook.
+    console.LockConsole();
+    const auto unlock = wil::scope_exit([&] { console.UnlockConsole(); });
+    RETURN_HR_IF(E_PENDING, WI_IsFlagClear(console.Flags, CONSOLE_INITIALIZED) || !console.HasActiveOutputBuffer());
     const auto size = console.GetActiveOutputBuffer().GetViewport().Dimensions();
-    *cols = size.width;
-    *rows = size.height;
+    const auto now = GetTickCount64();
+    const auto tick = now / bucketMs;
+    uint64_t rate = 0;
+    for (const auto& bucket : traffic)
+    {
+        if (tick - bucket.tick < traffic.size())
+            rate += bucket.bytes;
+    }
+    *result = { totalBytes, rate, now - lastOutput, size.width, size.height, exitCode, activity, reportedProgress(), command };
     return S_OK;
 }
 CATCH_RETURN()

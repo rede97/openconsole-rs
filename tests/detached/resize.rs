@@ -197,7 +197,7 @@ fn bounds_and_independent_sessions() {
     );
     denied(a.command("attach").args(["--size-policy", "bogus"]));
     assert_eq!(size(&a), (500, 300));
-    assert_eq!(b.info(), other);
+    assert_session_unchanged(&b.info(), &other);
     peer.child
         .stdin
         .as_mut()
@@ -226,15 +226,15 @@ fn abandoned_attach_does_not_resize() {
     let mut buf = [0; 4096];
     let n = pipe::read(&ctl, &mut buf, 1500).unwrap();
     let reply: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
-    assert_eq!(reply["result"], initial);
+    assert_session_unchanged(&reply["result"], &initial);
     drop(ctl);
     let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
     assert_ne!(unsafe { WaitNamedPipeW(wide.as_ptr(), 1500) }, 0);
-    assert_eq!(session.info(), initial);
+    assert_session_unchanged(&session.info(), &initial);
     denied(session.command("attach").stdin(Stdio::null()));
     denied(session.command("resize").args(["48", "36"]));
     assert!(session.command("detach").status().unwrap().success());
-    assert_eq!(session.info(), initial);
+    assert_session_unchanged(&session.info(), &initial);
     let mut peer = View::attach(&session);
     peer.child
         .stdin

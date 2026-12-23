@@ -1,5 +1,5 @@
 use crate::history::{self, Boundary};
-use openconsole_rs_core::{Attachment, Console, Output};
+use openconsole_rs_core::{Activity, Attachment, CommandState, Console, Output, Status};
 use openconsole_rs_protocol::pipe::{self, Listener, Session};
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -554,6 +554,35 @@ enum Action {
     Terminate,
 }
 
+fn telemetry(status: &Status) -> Value {
+    let kind = match status.activity {
+        Activity::Idle => "idle",
+        Activity::Progress => "progress",
+        Activity::Error => "error",
+        Activity::Indeterminate => "busy",
+        Activity::Paused => "paused",
+        Activity::Succeeded => "success",
+        Activity::Failed => "failure",
+        Activity::Finished => "finished",
+    };
+    let state = match status.command {
+        CommandState::Unknown => "unknown",
+        CommandState::Running => "running",
+        CommandState::Succeeded => "success",
+        CommandState::Failed => "failure",
+        CommandState::Finished => "finished",
+    };
+    json!({
+        "activity": {"kind": kind, "percent": status.percent()},
+        "command": {"state": state, "exit_code": status.exit_code()},
+        "vt": {
+            "bytes_total": status.vt_bytes,
+            "bytes_per_second": status.vt_bytes_per_second,
+            "last_output_ms_ago": status.last_output_ms_ago(),
+        }
+    })
+}
+
 fn handle(
     console: &Console,
     session: Session<'_>,
@@ -575,7 +604,7 @@ fn handle(
         "session.info" | "session.attach" | "session.history" | "session.snapshot" => {
             // Observe attachment and grid on the same side of the resize commit.
             let phase = active.as_ref().map(|c| c.seat.lock().unwrap());
-            let (cols, rows) = console.size().map_err(|_| NOT_READY)?;
+            let status = console.status().map_err(|_| NOT_READY)?;
             let mut scrollback = None;
             let mut activity = false;
             if req["method"] == "session.history" || req["method"] == "session.snapshot" {
@@ -618,9 +647,12 @@ fn handle(
             let mut info = json!({
                 "name":session.name, "namespace":session.scope.name(), "owner":session.scope.owner(),
                 "auth":session.auth_mode(), "pid":std::process::id(),
-                "cols":cols, "rows":rows, "attached":phase.as_deref() == Some(&Seat::Attached),
+                "cols":status.cols, "rows":status.rows, "attached":phase.as_deref() == Some(&Seat::Attached),
                 "history":history::info()
             });
+            if req["method"] == "session.info" {
+                info["telemetry"] = telemetry(&status);
+            }
             if let Some(id) = scrollback {
                 info["scrollback"] = json!({"version":1, "session_id":id});
             }

@@ -186,6 +186,24 @@ impl Session {
         success(&mut self.command("info"))
     }
 }
+// Output counters and time since the last write can change even when the
+// rejected operation leaves the session and its interactive seat untouched.
+fn assert_session_unchanged(actual: &serde_json::Value, expected: &serde_json::Value) {
+    for field in [
+        "name",
+        "namespace",
+        "owner",
+        "pid",
+        "auth",
+        "attached",
+        "cols",
+        "rows",
+        "history",
+    ] {
+        assert_eq!(actual[field], expected[field], "{field}");
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.command("kill").output();
@@ -284,7 +302,7 @@ fn scoped_capabilities() {
         denied(&mut cmd);
         denied(cmd.arg("--key-file").arg(other.key.as_ref().unwrap()));
     }
-    assert_eq!(protected.info(), initial);
+    assert_session_unchanged(&protected.info(), &initial);
     let mixed_case = success(
         cli()
             .args([
@@ -298,7 +316,7 @@ fn scoped_capabilities() {
     );
     assert_eq!(mixed_case["pid"], initial["pid"]);
     denied(public.command("kill").arg("--key-file").arg(file));
-    assert_eq!(public.info(), separate);
+    assert_session_unchanged(&public.info(), &separate);
 
     let mut v = View::attach(&protected);
     v.expect(">");

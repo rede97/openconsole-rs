@@ -30,13 +30,80 @@ unsafe extern "C" {
         first_console_arg: i32,
         history_enabled: bool,
     ) -> i32;
-    fn rc_size(cols: *mut i32, rows: *mut i32) -> i32;
+    fn rc_status(status: *mut Status) -> i32;
     fn rc_resize(cols: i32, rows: i32) -> i32;
     fn rc_attach(cols: i32, rows: i32) -> i32;
     fn rc_snapshot_timeout();
     fn rc_input(data: *const u8, len: usize) -> i32;
     fn rc_detach();
     fn rc_terminate();
+}
+
+/// Last VT activity hint, using the same discriminants as framed VT events.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    Idle,
+    Progress,
+    Error,
+    Indeterminate,
+    Paused,
+    Succeeded,
+    Failed,
+    Finished,
+}
+
+/// Shell-reported command phase, independent of the taskbar progress hint.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandState {
+    Unknown,
+    Running,
+    Succeeded,
+    Failed,
+    Finished,
+}
+
+/// One read of the native console state, without attachment or screen capture.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Status {
+    /// Cumulative UTF-8 length of VT output processed since host startup.
+    pub vt_bytes: u64,
+    /// Approximate bytes in the last second, sampled in 50 ms buckets.
+    pub vt_bytes_per_second: u64,
+    age_ms: u64,
+    pub cols: i32,
+    pub rows: i32,
+    code: u32,
+    pub activity: Activity,
+    progress: u8,
+    pub command: CommandState,
+}
+
+const _: () = assert!(size_of::<Status>() == 40);
+
+impl Status {
+    /// Time since the last nonempty VT write, or None before the first write.
+    pub fn last_output_ms_ago(&self) -> Option<u64> {
+        (self.vt_bytes != 0).then_some(self.age_ms)
+    }
+
+    /// Display percentage; indeterminate and command notifications have no value.
+    pub fn percent(&self) -> Option<u8> {
+        matches!(
+            self.activity,
+            Activity::Progress | Activity::Error | Activity::Paused
+        )
+        .then_some(self.progress)
+    }
+
+    /// OSC 133;D result. The upstream parser maps malformed codes to UINT_MAX.
+    pub fn exit_code(&self) -> Option<u32> {
+        (matches!(self.command, CommandState::Succeeded | CommandState::Failed)
+            && self.code != u32::MAX)
+            .then_some(self.code)
+    }
 }
 
 /// The process's single native console. Its methods take the console lock;
@@ -112,9 +179,18 @@ pub fn run_persistent(
 impl Console {
     /// Current grid dimensions, in character cells.
     pub fn size(&self) -> io::Result<(i32, i32)> {
-        let (mut cols, mut rows) = (0, 0);
-        check(unsafe { rc_size(&mut cols, &mut rows) })?;
-        Ok((cols, rows))
+        let state = self.status()?;
+        Ok((state.cols, state.rows))
+    }
+
+    /// Read application hints and output counters under one lock. No output
+    /// does not mean the program is idle, and hints are not process status.
+    pub fn status(&self) -> io::Result<Status> {
+        let mut state = std::mem::MaybeUninit::uninit();
+        // SAFETY: on success rc_status initializes all fields, using only the
+        // activity and command discriminants declared above.
+        check(unsafe { rc_status(state.as_mut_ptr()) })?;
+        Ok(unsafe { state.assume_init() })
     }
 
     /// Capture the active screen without attaching or keeping the console locked.

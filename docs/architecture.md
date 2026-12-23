@@ -121,7 +121,7 @@ sequenceDiagram
 
 | 方法 | 操作 |
 | --- | --- |
-| `session.info` | 获取已授权的会话信息。 |
+| `session.info` | 获取已授权的会话信息和可选 `telemetry` 状态样本，不预留数据管道。 |
 | `session.history` | 预留只读导出端点，指定 `format`（`text` 或 `json`）和可选的正整数 `limit`（字节）；`lines` 分页不接受 `limit`，见下文。 |
 | `session.snapshot` | 预留 `.snap`，用与历史相同的 PID、鉴权和分块规则按需读取活动页；仅接受 `format`（`text` 或 `json`），不接受 `limit`。 |
 | `session.attach` | 预留唯一数据端点，可指定初始尺寸；返回宿主信息。 |
@@ -132,6 +132,25 @@ sequenceDiagram
 `attach` 成功后，同一进程在 5 秒内打开 `.vt`。宿主核对客户端 PID，CLI 核对宿主 PID；密钥模式再次用新随机数验证 `.vt` 的证明。默认仍为原始 UTF-8 VT 双向流，只有显式协商滚动边界或活动提示时才对输出分帧。断开再连接必须重新申请。等待 `.vt` 时仍可查询、导出、取消或终止；`attached` 在认证和初始尺寸提交前为假。此时再次接入或显式缩放返回 `-32001`。当前无 JSON-RPC 通知、批量请求或多个并发控制者。
 
 **尺寸提交边界**：`session.attach` 校验尺寸并保留数据端点，响应中的 `cols` 和 `rows` 是申请时的实际值，不是目标值。只有 `.vt` 连接通过进程身份检查和所需的密钥认证后，宿主才在同一次控制台加锁期间应用初始尺寸、安装输入处理器并请求首屏快照。连接超时或身份核验失败不改网格。提交后断开不会回滚尺寸；可通过 `session.info` 查询当前值。
+
+### 无接管状态查询
+
+`openconsole-cli list`、`openconsole-cli info NAME` 和 Rust SDK `Client::info()` 使用已有的 `.ctl` 请求 `session.info`，无需 `attach`、`snapshot` 或启用历史。鉴权规则不变。新宿主在 `result` 中增加以下对象，旧宿主没有此字段，客户端按“不可用”处理。不要与 `session.attach` 响应中协商分帧的数字 `activity: 1` 混用。
+
+```json
+{
+  "telemetry": {
+    "activity": {"kind": "progress", "percent": 37},
+    "command": {"state": "running", "exit_code": null},
+    "vt": {"bytes_total": 14836, "bytes_per_second": 1520, "last_output_ms_ago": 63}
+  }
+}
+```
+
+- `activity.kind` 与下节的活动提示 0–7 依次对应 `idle`、`progress`、`error`、`busy`、`paused`、`success`、`failure`、`finished`。`percent` 只对进度、错误和暂停有值，沿用下节的显示规则；不是应用实际完成量的保证。
+- `command.state` 独立跟踪 OSC 133。未上报时为 `unknown`，C 为 `running`，D 为 `success`、`failure` 或没有退出码的 `finished`。`exit_code` 是应用报告的命令退出码，不是宿主或 Shell 的进程退出码；无值或原生解析器的无效码 `UINT_MAX` 返回 `null`。新命令清掉旧结果，RIS 清掉两类提示。进度标记不覆盖命令状态。
+- `vt` 在原生输出解析入口按每次写入的 UTF-8 长度计数，包含 VT 控制序列。不是网络带宽，不含接入快照、控制查询、历史下载、输入方向或绕过 VT 解析器的传统控制台绘制。`bytes_total` 在本宿主生命周期单调累加；`bytes_per_second` 是最近约一秒的字节数（20 个 50 ms 时间桶），与查询频率无关。`last_output_ms_ago` 是单调时钟下距最近非空 VT 写入的毫秒数，从未输出为 `null`。分离不重置计数。
+- 观察时可每秒查询一次。零输出不证明进程停止或等待输入，高输出也可能只是重复重绘。应用可任意发送标记，不能用它们自动授权、执行命令或判定任务可信。
 
 ### 可选输出分帧与活动提示
 

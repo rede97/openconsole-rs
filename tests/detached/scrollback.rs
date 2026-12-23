@@ -169,6 +169,84 @@ fn activity_producer() {
     ]);
 }
 
+const TELEMETRY_FRAMES: &[&str] = &[
+    "\x1b]133;C\x07\x1b]9;4;1;37\x07",
+    "界🙂\x1b]9;4;3\x07",
+    "\x1b]9;4;4\x07",
+    "\x1b]9;4;2;0\x07",
+    "\x1b]133;D;23\x1b\\",
+    "\x1b]133;C\x07",
+    "\x1b]133;D;0\x07",
+    "\x1b]133;D\x07",
+    "\x1bc",
+];
+
+#[test]
+#[ignore = "real ConDrv writer for status_without_a_viewer"]
+fn telemetry_producer() {
+    produce(TELEMETRY_FRAMES);
+}
+
+#[test]
+fn status_without_a_viewer() {
+    let (session, peer, ready, advance) = launch("scrollback::telemetry_producer", "0");
+    let info = || peer.request("session.info", json!({}))["result"].take();
+    let first = info();
+    assert_eq!(first["attached"], false);
+    assert_eq!(first["history"]["stored_bytes"], 0);
+    assert_eq!(
+        first["telemetry"]["activity"],
+        json!({"kind":"progress","percent":37})
+    );
+    assert_eq!(
+        first["telemetry"]["command"],
+        json!({"state":"running","exit_code":null})
+    );
+    let mut total = first["telemetry"]["vt"]["bytes_total"].as_u64().unwrap();
+    assert!(total >= TELEMETRY_FRAMES[0].len() as u64);
+    // The producer is blocked on our event. A status read must not itself
+    // count as output, nor clear a running command when the rate decays.
+    std::thread::sleep(Duration::from_millis(1100));
+    let quiet = session.info();
+    assert_eq!(quiet["telemetry"]["vt"]["bytes_total"], total);
+    assert_eq!(quiet["telemetry"]["vt"]["bytes_per_second"], 0);
+    assert!(
+        quiet["telemetry"]["vt"]["last_output_ms_ago"]
+            .as_u64()
+            .unwrap()
+            >= 1000
+    );
+    assert_eq!(quiet["telemetry"]["command"]["state"], "running");
+    assert_eq!(quiet["attached"], false);
+
+    let phases = [
+        ("busy", None, "running", None),
+        ("paused", Some(37), "running", None),
+        ("error", Some(37), "running", None),
+        ("failure", None, "failure", Some(23)),
+        ("idle", None, "running", None),
+        ("success", None, "success", Some(0)),
+        ("finished", None, "finished", None),
+        ("idle", None, "unknown", None),
+    ];
+    for (i, (activity, percent, command, code)) in phases.into_iter().enumerate() {
+        advance.signal();
+        ready.wait();
+        total += TELEMETRY_FRAMES[i + 1].len() as u64;
+        let sample = info();
+        assert_eq!(sample["attached"], false);
+        assert_eq!(sample["pid"], peer.pid);
+        let t = &sample["telemetry"];
+        assert_eq!(t["activity"], json!({"kind":activity,"percent":percent}));
+        assert_eq!(t["command"], json!({"state":command,"exit_code":code}));
+        assert_eq!(t["vt"]["bytes_total"], total);
+        if i == 0 {
+            assert_eq!(t["vt"]["bytes_per_second"], TELEMETRY_FRAMES[1].len());
+        }
+    }
+    advance.signal();
+}
+
 #[track_caller]
 fn next_activity(stream: &File, scrollback: bool) -> [u8; 4] {
     for _ in 0..100 {
@@ -215,6 +293,12 @@ fn activity_survives_detach() {
         let scrollback = history != "0";
         let stream = attach(json!({"activity":1, "scrollback":1}), scrollback);
         assert_eq!(next_activity(&stream, scrollback), [1, 37, 1, 0]);
+        let info = peer.request("session.info", json!({}));
+        assert_eq!(info["result"]["attached"], true);
+        assert_eq!(info["result"]["telemetry"]["activity"]["percent"], 37);
+        let total = info["result"]["telemetry"]["vt"]["bytes_total"]
+            .as_u64()
+            .unwrap();
         if scrollback {
             assert_eq!(u32::from_le_bytes(read(&stream)), 0);
             read::<32>(&stream);
@@ -225,9 +309,17 @@ fn activity_survives_detach() {
         }
         detach(stream);
 
+        let info = peer.request("session.info", json!({}));
+        assert_eq!(info["result"]["telemetry"]["command"]["exit_code"], 0);
+        let after = info["result"]["telemetry"]["vt"]["bytes_total"]
+            .as_u64()
+            .unwrap();
+        assert!(after > total);
         // No scrollback request, even on a history-enabled host.
         let stream = attach(json!({"activity":1}), false);
         assert_eq!(next_activity(&stream, false), [5, 0, 1, 0]);
+        let info = peer.request("session.info", json!({}));
+        assert_eq!(info["result"]["telemetry"]["vt"]["bytes_total"], after);
         step();
         assert_eq!(next_activity(&stream, false), [0, 0, 0, 0]);
         assert_eq!(next_activity(&stream, false), [7, 0, 0, 0]);

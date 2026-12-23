@@ -200,7 +200,7 @@ fn overlays(src: &Path, out: &Path) {
             (
                 "// If in the alt buffer, switch back to main before doing anything else.",
                 "",
-                "if (reconsole::persistent) { reconsole::setActivity(reconsole::Activity::Idle); }\n    // If in the alt buffer, switch back to main before doing anything else.",
+                "if (reconsole::persistent) { reconsole::resetActivity(); }\n    // If in the alt buffer, switch back to main before doing anything else.",
             ),
             (
                 "_pages.ActivePage().Buffer().StartOutput();",
@@ -210,22 +210,25 @@ fn overlays(src: &Path, out: &Path) {
             (
                 "_pages.ActivePage().Buffer().EndCurrentCommand(error);",
                 "",
-                r#"if (reconsole::persistent)
-            {
-                using reconsole::Activity;
-                reconsole::setActivity(!error ? Activity::Finished : (*error ? Activity::Failed : Activity::Succeeded));
-            }
-            _pages.ActivePage().Buffer().EndCurrentCommand(error);"#,
+                "if (reconsole::persistent) { reconsole::commandFinished(error); }\n            _pages.ActivePage().Buffer().EndCurrentCommand(error);",
             ),
         ],
     );
     project(
         "host/_stream.cpp",
-        &[(
-            "write(offset, injection.offset);",
-            "",
-            "if (reconsole::persistent) { break; }\n            write(offset, injection.offset);",
-        )],
+        &[
+            // Measure what the output parser consumed, not the optional front-end writer.
+            (
+                "stateMachine.ProcessString(str);",
+                "",
+                "stateMachine.ProcessString(str);\n    if (reconsole::persistent) { reconsole::recordVt(str); }",
+            ),
+            (
+                "write(offset, injection.offset);",
+                "",
+                "if (reconsole::persistent) { break; }\n            write(offset, injection.offset);",
+            ),
+        ],
     );
     // The parser state is private. Bind a read-only accessor inside its
     // constructor rather than maintaining a second copy across resets, macros

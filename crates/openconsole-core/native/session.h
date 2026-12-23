@@ -37,7 +37,10 @@ namespace reconsole
         Finished = 7,
     };
     void setActivity(Activity kind, uint8_t percent = 0) noexcept;
+    void resetActivity() noexcept;
     void commandStarted() noexcept;
+    void commandFinished(std::optional<unsigned int> code) noexcept;
+    void recordVt(std::wstring_view text) noexcept;
     void commit() noexcept;
     void output(std::string_view bytes) noexcept;
     void finish() noexcept;

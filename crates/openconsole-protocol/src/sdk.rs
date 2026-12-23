@@ -61,7 +61,9 @@ impl Client {
         )
     }
 
-    /// Retrieve live dimensions, attachment status and history statistics.
+    /// Retrieve dimensions, attachment status and history without attaching.
+    /// New hosts also include `telemetry` with activity, command and VT output
+    /// counters. A missing field means unsupported, not an idle application.
     pub fn info(&self) -> io::Result<Value> {
         self.request("session.info", json!({}))
     }
