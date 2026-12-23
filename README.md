@@ -44,6 +44,10 @@ cargo build --release --locked
 cargo run --release --locked --example capture -- --capture -- cmd.exe /d /q
 ```
 
+For a separate Rust host, `bash tools/export-core.sh` exports a local binary SDK to `target/core-sdk`. Pass its generated `core.toml` to `cargo --config <absolute-path-to-core.toml> build --release` in the consuming project. It supplies `openconsole_rs_core`, the native library search path and `OPENCONSOLE_CORE_SDK` for the manifest and resource. Use the same rustc, target architecture and MSVC tools. Re-export after a compiler change or moving the directory; this is not a stable ABI or a public SDK download.
+
+自定义 Rust 宿主可在此目录通过 Git Bash 执行 `bash tools/export-core.sh`，在消费工程使用 `cargo --config <core.toml 的绝对路径> build --release`。工作流中的 `core-sdk-x64` / `core-sdk-arm64` 是构建中间产物，不加入标准发行包。移动 SDK 目录后在其中运行 `bash configure-core.sh` 重新生成本机配置；更换编译器、架构或 MSVC 工具链后重新导出。
+
 From Git Bash, run `bash tools/package.sh x64` or `bash tools/package.sh arm64` with the matching native toolchain. This checks the Microsoft package and DLL hashes, verifies the DLL signature, and probes the actual host before packaging. The DLL is a test fixture only.
 
 用对应架构的原生工具链，在 Git Bash 中执行 `bash tools/package.sh x64` 或 `bash tools/package.sh arm64`。脚本在打包前核对微软包及 DLL 的哈希、验证 DLL 签名，并通过真实 ConPTY 验证宿主。DLL 只用于验证，不随包发布。
