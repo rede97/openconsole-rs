@@ -1,55 +1,49 @@
 # openconsole-rs
 
-A headless Windows console host built from [Windows Terminal v1.25.2733.0](https://github.com/microsoft/terminal/releases/tag/v1.25.2733.0) with a Rust entry point. Run a shell or TUI without a window and reconnect to the same process.
+**[English](#english) · [中文](#中文)**
 
-[Download the x64 or ARM64 ZIP](https://github.com/rede97/openconsole-rs/releases/latest) and extract it. Only `conpty.dll` is signed by Microsoft. The two executables are built by this project.
+## English
 
-## Persistent sessions
+`openconsole-rs-core` is the only Cargo package here. It provides a Rust library for hosting **one Windows console per process** and builds the standard headless `OpenConsole.exe` for ConPTY. The console engine is native code from [Windows Terminal v1.25.2733.0](https://github.com/microsoft/terminal/releases/tag/v1.25.2733.0), not a Rust reimplementation.
 
-From the extracted directory in `cmd.exe`:
+| Goal | Use |
+| --- | --- |
+| Run a shell or console application under ConPTY | Pair `OpenConsole.exe` with a matching `conpty.dll`. The host handles inherited handles, VT input/output, signals, resizing and shutdown. Your application draws the terminal. |
+| Build a custom Rust host | Use the [core library](crates/openconsole-core/src/lib.rs) to read the active screen, send input, resize the grid or receive display updates. The [capture example](crates/openconsole-core/examples/capture.rs) reads the native screen without parsing VT output. |
 
-```cmd
-OpenConsole.exe --persistent work -- cmd.exe /d /q
-openconsole-cli attach work
-```
+The executable has no UI, reattachment endpoint, session manager or network listener. It rejects `--persistent` as the first argument with exit code `87`. There is no persistence feature, client SDK or management CLI in this repository.
 
-Press **Ctrl+]** to detach. Run `openconsole-cli attach work` to reconnect, `openconsole-cli snapshot work` to read the screen, or `openconsole-cli kill work` to stop the session. History is off by default; add `--history 1MiB` before `--` to enable it.
+### Deploy with ConPTY
 
-The host runs independently of the CLI and DLL. Access is local to the same Windows user, logon and integrity level. For an additional credential, use `--key-file PATH` on creation and on each client command. See the [local protocol](docs/architecture.md).
+1. Choose the [x64 or ARM64 release](https://github.com/rede97/openconsole-rs/releases) for your application and verify the ZIP against its `.sha256` file. The ZIP contains only `OpenConsole.exe` and the [Microsoft Terminal license](LICENSE-Microsoft-Terminal). The executable is built by this project, not signed by Microsoft. The historical [v0.1.0 bundle](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) predates this layout.
+2. Obtain `runtimes/win-x64/native/conpty.dll` or `runtimes/win-arm64/native/conpty.dll` from the [matching Microsoft package](https://github.com/microsoft/terminal/releases/download/v1.25.2733.0/Microsoft.Windows.Console.ConPTY.1.25.260930003.nupkg). Place it beside `OpenConsole.exe` in a trusted application directory. **Never replace Windows system files.**
+3. Load that DLL explicitly and use its ConPTY API. A successful call to the system `CreatePseudoConsole` alone does not prove that your copy of the host ran.
 
-With history enabled, compatible [ConView](https://github.com/rede97/conview) clients can scroll back through output produced while detached. The host sends the current screen first; older main-screen rows are fetched on demand with their colors and text styles, without replaying old commands. Plain-text exports and raw VT clients need no style support.
+## 中文
 
-Applications can report progress (`OSC 9;4`) and shell command results (`OSC 133;C` / `D`). ConView restores the last reported state on reconnect even with history off. These are display hints, not proof that a process succeeded.
+本仓库只有一个 Cargo 包 `openconsole-rs-core`：它既是 Rust 控制台运行库，也生成供 ConPTY 使用的标准无头 `OpenConsole.exe`。**一个宿主进程管理一个 Windows 控制台**，其中可以运行 Shell 和它的子进程。底层使用 [Windows Terminal v1.25.2733.0](https://github.com/microsoft/terminal/releases/tag/v1.25.2733.0) 的原生控制台引擎，并非用 Rust 重写的终端模拟器。
 
-Local windows and persistent sessions use `TERM=xterm-256color` when the launcher leaves `TERM` unset, empty or `dumb`, so programs such as `clear` can emit terminal commands. Other terminal types and external ConPTY sessions keep their inherited settings.
+- **接入 ConPTY**：宿主处理继承句柄、VT 输入输出、信号、尺寸调整与关闭。终端界面由调用方绘制。宿主不提供断线重连、会话管理或网络监听。首参数为 `--persistent` 时直接返回错误码 `87`。本仓库不提供持久化功能开关、客户端 SDK 或管理命令行工具。
+- **开发自定义宿主**：直接使用 [Rust 库](crates/openconsole-core/src/lib.rs) 读取活动屏幕、输入、调整字符网格或接收显示更新。[读屏示例](crates/openconsole-core/examples/capture.rs) 不用自行解析 VT 流。详见[架构与能力边界](docs/architecture.md)。
 
-## Monitor without attaching
+### 部署到应用目录
 
-Run `openconsole-cli list` for accessible sessions or `openconsole-cli info work` for one. On supporting hosts, `telemetry` reports application progress/errors, the latest shell command state and exit code, and VT output bytes per second. No viewer or history recording is required. A quiet terminal may still be computing; older hosts omit `telemetry`.
+1. 按应用架构下载 [x64 或 ARM64 发行包](https://github.com/rede97/openconsole-rs/releases)，用 `.sha256` 校验 ZIP。压缩包仅含项目构建的 `OpenConsole.exe` 和[微软许可](LICENSE-Microsoft-Terminal)，程序没有微软签名。旧版 [v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) 是拆分前的组合包。
+2. 从[匹配的微软包](https://github.com/microsoft/terminal/releases/download/v1.25.2733.0/Microsoft.Windows.Console.ConPTY.1.25.260930003.nupkg) 中取出 `runtimes/win-x64/native/conpty.dll` 或 `runtimes/win-arm64/native/conpty.dll`，与 `OpenConsole.exe` 放在同一个可信应用目录。**不要替换 Windows 系统文件。**
+3. 显式加载该 DLL 并使用它导出的 ConPTY API。仅调用系统的 `CreatePseudoConsole` 成功，不能证明启动的是这个宿主。
 
-## ConPTY compatibility
+## Build and verify / 构建与验证
 
-Keep `OpenConsole.exe` next to the bundled `conpty.dll` in your application's directory. Standard `--headless` sessions do not persist. Never replace Windows system files.
+Use a Git clone, stable Rust (MSVC), Visual Studio C++ tools for x64 or ARM64 and Windows SDK 10.0.26100.0. Run from the repository root. The build checks the [pinned upstream version](terminal.version) and writes `target\release\OpenConsole.exe`.
 
-## Rust crates
-
-- `openconsole-rs-protocol`: [Windows client SDK](crates/openconsole-protocol/README.md). No Terminal checkout or native host build.
-- `openconsole-rs-core`: process-wide ConDrv runtime and [capture example](crates/openconsole-core/examples/capture.rs). No IPC or protocol dependency.
-- `openconsole-rs-host`: `OpenConsole.exe`, including local IPC, authentication and bounded history.
-- `openconsole-rs-cli`: `openconsole-cli.exe` and the stress probe.
-
-For a custom host, use the Core crate from this checkout with the static MSVC runtime. The example runs a real shell and reads its active screen without a pipe or VT parser:
+请使用 Git 克隆仓库，安装稳定版 Rust（MSVC）、对应架构的 Visual Studio C++ 工具和 Windows SDK 10.0.26100.0。在仓库根目录执行以下命令，构建会校验[上游版本](terminal.version)，生成 `target\release\OpenConsole.exe`。
 
 ```cmd
-cargo run --release -p openconsole-rs-core --example capture -- --capture -- cmd.exe /d /q
+git submodule update --init terminal
+cargo build --release --locked
+cargo run --release --locked --example capture -- --capture -- cmd.exe /d /q
 ```
 
-Core supports one console per process. `run_local` exposes committed styled rows, cursor and input modes to an in-process `Display`, without a second VT parser or a pipe. Callbacks run under the console lock: enqueue work and render later. The optional `openconsole-cpui.exe` build lives in [ConView](https://github.com/rede97/conview); the normal `OpenConsole.exe` build remains headless.
+From Git Bash, run `bash tools/package.sh x64` or `bash tools/package.sh arm64` with the matching native toolchain. This checks the Microsoft package and DLL hashes, verifies the DLL signature, and probes the actual host before packaging. The DLL is a test fixture only.
 
-## Build
-
-Install Git, stable Rust (MSVC), Visual Studio C++ tools for x64 or ARM64, and Windows SDK 10.0.26100.0. Run `cargo build --release --locked` from a Git clone. The build checks the [pinned tag](terminal.version) against the `terminal` submodule commit.
-
-CI verifies the official [ConPTY package](https://github.com/microsoft/terminal/releases/download/v1.25.2733.0/Microsoft.Windows.Console.ConPTY.1.25.260930003.nupkg) and DLL checksums, Microsoft Authenticode signature and host compatibility before packaging. Local Cargo builds do not download the DLL.
-
-[Microsoft Terminal license](LICENSE-Microsoft-Terminal)
+用对应架构的原生工具链，在 Git Bash 中执行 `bash tools/package.sh x64` 或 `bash tools/package.sh arm64`。脚本在打包前核对微软包及 DLL 的哈希、验证 DLL 签名，并通过真实 ConPTY 验证宿主。DLL 只用于验证，不随包发布。

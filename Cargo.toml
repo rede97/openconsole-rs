@@ -1,22 +1,10 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/openconsole-core",
-    "crates/openconsole-host",
-    "crates/openconsole-protocol",
-    "crates/openconsole-cli",
-]
+members = ["crates/openconsole-core"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-
-[workspace.dependencies]
-openconsole-rs-core = { path = "crates/openconsole-core" }
-openconsole-rs-protocol = { version = "0.1.0", path = "crates/openconsole-protocol" }
-getrandom = "0.4"
-serde_json = "1"
-windows-sys = "0.61.2"
 
 [profile.release]
 opt-level = "s"

@@ -390,10 +390,30 @@ fn main() {
     // path and native library propagate to consumers through the Rust rlib.
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static:-bundle=headless_host");
-    println!("cargo:resource={}", out.join("obj/host.res").display());
+    // Consumers can opt into the same resources via DEP_OPENCONSOLE_CORE_*.
+    // Only our OpenConsole binary gets these linker options automatically.
+    let resource = out.join("obj/host.res");
+    let manifest = src.join("host/exe/openconsole.exe.manifest");
+    println!("cargo:resource={}", resource.display());
+    println!("cargo:manifest={}", manifest.display());
     println!(
-        "cargo:manifest={}",
-        src.join("host/exe/openconsole.exe.manifest").display()
+        "cargo:rustc-link-arg-bin=OpenConsole={}",
+        resource.display()
+    );
+    println!("cargo:rustc-link-arg-bin=OpenConsole=/LTCG");
+    println!("cargo:rustc-link-arg-bin=OpenConsole=/guard:cf");
+    println!("cargo:rustc-link-arg-bin=OpenConsole=delayimp.lib");
+    for dll in ["icu", "UIAutomationCore", "ole32", "oleaut32", "propsys"] {
+        println!("cargo:rustc-link-arg-bin=OpenConsole=/DELAYLOAD:{dll}.dll");
+    }
+    println!("cargo:rustc-link-arg-bin=OpenConsole=/MANIFEST:EMBED");
+    println!(
+        "cargo:rustc-link-arg-bin=OpenConsole=/MANIFESTINPUT:{}",
+        manifest.display()
+    );
+    println!(
+        "cargo:rustc-link-arg-bin=OpenConsole=/MAP:{}",
+        out.join("host.map").display()
     );
     for lib in [
         "ntdll",

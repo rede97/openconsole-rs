@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run in Git Bash at the repository root after cargo build --release --locked.
+# Run in Git Bash at the repository root with the matching native toolchain.
 set -euo pipefail
 
 tag=$(tr -d '\r\n' < terminal.version)
@@ -13,16 +13,18 @@ case "$arch" in
 esac
 archive=openconsole-rs-windows-$arch.zip
 
+cargo build --release --locked --bin OpenConsole
+bsdtar="${SYSTEMROOT:-$SystemRoot}/System32/tar.exe"
 mkdir -p target/package target/dist
 curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
     "https://github.com/microsoft/terminal/releases/download/$tag/$asset" -o "target/$asset"
 echo "$package_sha256  target/$asset" | sha256sum --check
 # Do not extract Microsoft's OpenConsole.exe or any other architecture.
-"$SYSTEMROOT/System32/tar.exe" -xOf "target/$asset" "runtimes/win-$arch/native/conpty.dll" > target/package/conpty.dll
+"$bsdtar" -xOf "target/$asset" "runtimes/win-$arch/native/conpty.dll" > target/package/conpty.dll
 echo "$dll_sha256  target/package/conpty.dll" | sha256sum --check
-cp target/release/OpenConsole.exe target/release/openconsole-cli.exe README.md LICENSE-Microsoft-Terminal terminal.version target/package/
+cp target/release/OpenConsole.exe LICENSE-Microsoft-Terminal target/package/
 MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c 'tools\verify-conpty.cmd' "$arch"
 
-"$SYSTEMROOT/System32/tar.exe" -a -cf "target/dist/$archive" -C target/package \
-    OpenConsole.exe openconsole-cli.exe conpty.dll README.md LICENSE-Microsoft-Terminal terminal.version
+# conpty.dll is a verified test fixture, not part of this distribution.
+"$bsdtar" -a -cf "target/dist/$archive" -C target/package OpenConsole.exe LICENSE-Microsoft-Terminal
 (cd target/dist && sha256sum "$archive" > "$archive.sha256")
