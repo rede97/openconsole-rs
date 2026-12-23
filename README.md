@@ -4,14 +4,20 @@
 
 ## English
 
-`openconsole-rs-core` is the only Cargo package here. It provides a Rust library for hosting **one Windows console per process** and builds the standard headless `OpenConsole.exe` for ConPTY. The console engine is native code from [Windows Terminal v1.25.2733.0](https://github.com/microsoft/terminal/releases/tag/v1.25.2733.0), not a Rust reimplementation.
+`openconsole-rs` brings the native [Windows Terminal console engine](https://github.com/microsoft/terminal/releases/tag/v1.25.2733.0) to Rust. Its `openconsole-rs-core` library powers both the standard headless `OpenConsole.exe` distributed here and [ReConsole](https://github.com/rede97/ReConsole)'s persistent Windows terminal host. You can use the same library to build your own host. Each host process manages **one Windows console**, including the shell and its child processes.
 
 | Goal | Use |
 | --- | --- |
 | Run a shell or console application under ConPTY | Pair `OpenConsole.exe` with a matching `conpty.dll`. The host handles inherited handles, VT input/output, signals, resizing and shutdown. Your application draws the terminal. |
-| Build a custom Rust host | Use the [core library](crates/openconsole-core/src/lib.rs) to read the active screen, send input, resize the grid or receive display updates. The [capture example](crates/openconsole-core/examples/capture.rs) reads the native screen without parsing VT output. |
+| Keep a shell running across editor restarts | Use the [ReConsole SDK and its Windows host](https://github.com/rede97/ReConsole). That host uses the core's `run_persistent()` entry point and adds authenticated reattachment over named pipes. |
+| Build a custom Rust host | Start with the [capture example](crates/openconsole-core/examples/capture.rs) to read the native screen without parsing VT output. The [core library](crates/openconsole-core/src/lib.rs) also supports input, resizing, display updates and history callbacks. |
+| Build a graphical host | See [ConView's `openconsole-cpui`](https://github.com/rede97/conview/tree/main/openconsole-cpui). In local mode, `run_local()` puts the console and the [CPUI](https://github.com/DEEIX-AI/cpui) window in one process. CPUI draws cells, styles and the cursor directly from the native screen. |
 
-The executable has no UI, reattachment endpoint, session manager or network listener. It rejects `--persistent` as the first argument with exit code `87`. There is no persistence feature, client SDK or management CLI in this repository.
+Both projects use the filename `OpenConsole.exe`. Choose the ConPTY build from this project for `conpty.dll`, or the persistent build from ReConsole for its SDK.
+
+### Why separate the core from the host?
+
+Windows already maintains the screen, cursor and active buffer for a console. ReConsole reads that state directly from the core when a client reconnects. A middle process doesn't have to parse VT output continuously to keep a second screen in sync. Close the last window and its rendering caches can go away while the shell keeps running. With many long-lived sessions, that leaves more memory for the agents doing the work.
 
 ### Deploy with ConPTY
 
@@ -21,10 +27,20 @@ The executable has no UI, reattachment endpoint, session manager or network list
 
 ## 中文
 
-本仓库只有一个 Cargo 包 `openconsole-rs-core`：它既是 Rust 控制台运行库，也生成供 ConPTY 使用的标准无头 `OpenConsole.exe`。**一个宿主进程管理一个 Windows 控制台**，其中可以运行 Shell 和它的子进程。底层使用 [Windows Terminal v1.25.2733.0](https://github.com/microsoft/terminal/releases/tag/v1.25.2733.0) 的原生控制台引擎，并非用 Rust 重写的终端模拟器。
+`openconsole-rs` 让 Rust 应用直接使用 [Windows Terminal 的原生控制台引擎](https://github.com/microsoft/terminal/releases/tag/v1.25.2733.0)。核心库 `openconsole-rs-core` 既是本项目标准无头宿主的基础，也是 [ReConsole](https://github.com/rede97/ReConsole) 在 Windows 上实现持久化会话的基础。其他项目也可以用它开发自己的控制台宿主。**一个宿主进程管理一个 Windows 控制台**，其中可以运行 Shell 和它的子进程。
 
-- **接入 ConPTY**：宿主处理继承句柄、VT 输入输出、信号、尺寸调整与关闭。终端界面由调用方绘制。宿主不提供断线重连、会话管理或网络监听。首参数为 `--persistent` 时直接返回错误码 `87`。本仓库不提供持久化功能开关、客户端 SDK 或管理命令行工具。
-- **开发自定义宿主**：直接使用 [Rust 库](crates/openconsole-core/src/lib.rs) 读取活动屏幕、输入、调整字符网格或接收显示更新。[读屏示例](crates/openconsole-core/examples/capture.rs) 不用自行解析 VT 流。详见[架构与能力边界](docs/architecture.md)。
+- **接入 ConPTY**：将本项目发布的 `OpenConsole.exe` 与匹配的 `conpty.dll` 配套使用。宿主处理 VT 输入输出、信号、尺寸调整与关闭，应用负责绘制界面。
+- **让编辑器重启后接回原来的 Shell**：使用 [ReConsole SDK 和配套的 Windows 宿主](https://github.com/rede97/ReConsole)。该宿主通过核心库的 `run_persistent()` 保持控制台运行，并通过命名管道实现身份验证和重新接入。
+- **二次开发**：从[读屏示例](crates/openconsole-core/examples/capture.rs)开始，直接读取原生屏幕，无需反向解析 VT 输出。[核心库](crates/openconsole-core/src/lib.rs)还提供输入、网格调整、显示更新和历史回调。详见[如何选择宿主入口](docs/architecture.md)。
+- **开发图形宿主**：参考 [ConView 的 `openconsole-cpui`](https://github.com/rede97/conview/tree/main/openconsole-cpui)。本地模式通过 `run_local()` 在同一进程中运行控制台和 [CPUI](https://github.com/DEEIX-AI/cpui) 窗口，直接读取原生单元格、样式和光标进行绘制。
+
+两个项目的宿主都叫 `OpenConsole.exe`。使用 `conpty.dll` 时从本项目下载标准版；使用 ReConsole SDK 时从 ReConsole 下载持久版。
+
+### 为什么把控制台内核与宿主分开？
+
+**下一代终端应该把更多内存留给 Agent。** Windows 控制台本来就维护着字符网格、光标和主备屏。把这套能力开放给宿主后，ReConsole 在客户端重连时可以直接读取原生屏幕，不必再让中间进程持续解析 VT 输出、同步维护第二份屏幕。
+
+即使十个 Agent 同时在后台工作，也只有正在查看的会话需要绘制界面。关闭最后一个窗口，前端的字形缓存和渲染缓冲就可以释放，Agent 仍在原来的控制台里运行。
 
 ### 部署到应用目录
 
