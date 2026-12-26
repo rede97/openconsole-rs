@@ -33,6 +33,10 @@ unsafe extern "C" {
         local: bool,
     ) -> i32;
     fn rc_status(status: *mut Status) -> i32;
+    fn rc_title(
+        out: *mut c_void,
+        copy: unsafe extern "C" fn(*mut c_void, *const u16, usize),
+    ) -> i32;
     fn rc_resize(cols: i32, rows: i32) -> i32;
     fn rc_attach(cols: i32, rows: i32) -> i32;
     fn rc_snapshot_timeout();
@@ -212,6 +216,21 @@ impl Console {
         // activity and command discriminants declared above.
         check(unsafe { rc_status(state.as_mut_ptr()) })?;
         Ok(unsafe { state.assume_init() })
+    }
+
+    /// The hosted console's current title, even when detached. The application
+    /// controls this text; it is not a process identity or a trusted path.
+    pub fn title(&self) -> io::Result<String> {
+        unsafe extern "C" fn copy(out: *mut c_void, title: *const u16, len: usize) {
+            // SAFETY: rc_title lends a nonempty UTF-16 view under the console
+            // lock, only for this synchronous call with our exclusive output.
+            let text = unsafe { std::slice::from_raw_parts(title, len) };
+            unsafe { *out.cast::<String>() = String::from_utf16_lossy(text) };
+        }
+
+        let mut title = String::new();
+        check(unsafe { rc_title(std::ptr::from_mut(&mut title).cast(), copy) })?;
+        Ok(title)
     }
 
     /// Capture the active screen without attaching or keeping the console locked.

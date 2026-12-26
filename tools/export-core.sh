@@ -28,6 +28,8 @@ dir="target/core-sdk/$id"
 mkdir -p "$dir"
 cp "$rlib" "$out/headless_host.lib" "$out/obj/host.res" "$manifest" LICENSE-Microsoft-Terminal "$dir/"
 rustc -vV > "$dir/rustc.txt"
+# Consumers can opt into new APIs while still accepting older SDKs.
+printf '%s\n' title > "$dir/features"
 printf '%s\n' "$id" > target/core-sdk/active
 cp tools/configure-core.sh target/core-sdk/
 bash target/core-sdk/configure-core.sh

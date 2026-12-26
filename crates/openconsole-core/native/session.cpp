@@ -281,6 +281,24 @@ try
 }
 CATCH_RETURN()
 
+// GetConsoleTitleW reads the client process's console. Read the actual
+// hosted console instead, including while no interactive seat is attached.
+extern "C" HRESULT rc_title(void* out, void (*copy)(void*, const wchar_t*, size_t)) noexcept
+try
+{
+    auto& console = ServiceLocator::LocateGlobals().getConsoleInformation();
+    console.LockConsole();
+    const auto unlock = wil::scope_exit([&] { console.UnlockConsole(); });
+    RETURN_HR_IF(E_PENDING, WI_IsFlagClear(console.Flags, CONSOLE_INITIALIZED));
+    const auto title = console.GetTitle();
+    if (!title.empty())
+    {
+        copy(out, title.data(), title.size());
+    }
+    return S_OK;
+}
+CATCH_RETURN()
+
 static HRESULT resizeLocked(int cols, int rows)
 {
     auto& console = ServiceLocator::LocateGlobals().getConsoleInformation();
