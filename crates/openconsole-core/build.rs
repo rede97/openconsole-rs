@@ -291,7 +291,7 @@ fn overlays(src: &Path, out: &Path) {
             (
                 "_lastMutationId++;",
                 "",
-                "if (reconsole::trackRows) { reconsole::dirty(*this, index); }\n    _lastMutationId++;",
+                "if (reconsole::local) { reconsole::dirty(*this, index); }\n    _lastMutationId++;",
             ),
             (
                 "GetMutableRowByOffset(0).Reset(fillAttributes);",

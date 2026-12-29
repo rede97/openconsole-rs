@@ -13,15 +13,15 @@ pub trait Output: Sync {
 }
 
 /// Optional scrollback recorder. The same lock, lifetime and non-reentrancy
-/// requirements as [`Output`] apply. A frame commits preceding lines/resizes.
+/// requirements as [`Output`] apply. Only rows leaving the main grid enter
+/// history. Resizing or repainting a screen does not record another frame.
 pub trait History: Sync {
-    /// Advance the scrollback cutoff on the next committed frame (ED 3).
+    /// Advance the scrollback cutoff on the next commit (ED 3).
     fn clear_scrollback(&self);
-    fn checkpoint(&self) -> bool;
     fn gap(&self);
-    fn resize(&self, cols: i32, rows: i32);
     fn line(&self, text: &str, wrapped: bool, runs: &[StyleRun]);
-    fn frame(&self, data: &str, cols: i32, rows: i32, snapshot: bool);
+    /// Publish pending rows and clears at a safe parser boundary.
+    fn commit(&self);
 }
 
 /// In-process screen consumer. As with [`Output`], callbacks are serialized
@@ -153,16 +153,12 @@ extern "C" fn rc_clear_scrollback() {
     }
 }
 #[unsafe(no_mangle)]
-extern "C" fn rc_history_checkpoint() -> bool {
-    history().checkpoint()
+extern "C" fn rc_history_commit() {
+    history().commit()
 }
 #[unsafe(no_mangle)]
 extern "C" fn rc_history_gap() {
     history().gap()
-}
-#[unsafe(no_mangle)]
-extern "C" fn rc_history_resize(cols: i32, rows: i32) {
-    history().resize(cols, rows)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rc_history_line(
@@ -197,15 +193,4 @@ unsafe extern "C" fn rc_display_line(
 #[unsafe(no_mangle)]
 extern "C" fn rc_present(frame: &Frame) {
     display().present(*frame)
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rc_history_frame(
-    data: *const u8,
-    len: usize,
-    cols: i32,
-    rows: i32,
-    snapshot: bool,
-) {
-    let text = unsafe { std::str::from_utf8_unchecked(borrowed(data, len)) };
-    history().frame(text, cols, rows, snapshot);
 }

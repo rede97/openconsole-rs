@@ -19,9 +19,7 @@ struct HistoryRun
 static_assert(sizeof(HistoryRun) == 20);
 
 extern "C" void rc_history_line(const char* data, size_t len, bool wrapped, const HistoryRun* runs, size_t count) noexcept;
-extern "C" void rc_history_resize(int cols, int rows) noexcept;
-extern "C" bool rc_history_checkpoint() noexcept;
-extern "C" void rc_history_frame(const char* data, size_t len, int cols, int rows, bool snapshot) noexcept;
+extern "C" void rc_history_commit() noexcept;
 extern "C" void rc_history_gap() noexcept;
 extern "C" void rc_clear_scrollback() noexcept;
 
@@ -180,8 +178,7 @@ namespace
                     const auto& row = buffer.GetRowByOffset(top + i);
                     til::hasher hash;
                     hash.write(row.GetLineRendition()).write(row.GetText());
-                    if (reconsole::local)
-                        hash.write(row.WasWrapForced()).write(row.WasDoubleBytePadded());
+                    hash.write(row.WasWrapForced()).write(row.WasDoubleBytePadded());
                     for (const auto& run : row.Attributes().runs())
                     {
                         hash.write(run.length).write(static_cast<const void*>(&run.value), sizeof(run.value));
@@ -205,8 +202,6 @@ namespace
         bool delayed;
         bool blinking;
         bool visible;
-
-        bool operator==(const CursorState&) const = default;
     };
 
     CursorState cursor_state(const SCREEN_INFORMATION& screen)
@@ -236,7 +231,7 @@ namespace
         }
     }
 
-    void append_page(std::string& out, const SCREEN_INFORMATION& screen, const TextBuffer& buffer, til::size size, Changes* patch = nullptr)
+    void append_page(std::string& out, const SCREEN_INFORMATION& screen, const TextBuffer& buffer, til::size size)
     {
         // DECSET 1049 saves the cursor before entering the alternate page.
         // The host restores those coordinates, not the reflowed text offset.
@@ -247,11 +242,7 @@ namespace
         const auto bottom = std::min(page.BottomExclusive(), top + size.height);
         const auto pending = cursor.wrap && cursor.delayed && pos.x + 1 == size.width && pos.y >= top && pos.y < bottom;
 
-        out += "\x1b[?25l\x1b[?7l\x1b[0m\x1b[0\"q";
-        if (!patch)
-            out += "\x1b[H\x1b[2J";
-        else if (patch->scrolled)
-            fmt::format_to(std::back_inserter(out), FMT_COMPILE("\x1b[{}S"), patch->scrolled);
+        out += "\x1b[?25l\x1b[?7l\x1b[0m\x1b[0\"q\x1b[H\x1b[2J";
         TextAttribute current;
         const auto paint = [&](til::CoordType y) {
             const auto& row = buffer.GetRowByOffset(y);
@@ -263,18 +254,10 @@ namespace
                 const auto blankStart = row.size() - runs.back().length;
                 limit = std::min(limit, std::max(blankStart, row.GetLastNonSpaceColumn()));
             }
-            const auto replace = patch && y < bottom - patch->scrolled;
-            if (!replace && limit == 0 && rendition == LineRendition::SingleWidth)
+            if (limit == 0 && rendition == LineRendition::SingleWidth)
                 return;
 
             fmt::format_to(std::back_inserter(out), FMT_COMPILE("\x1b[{};1H"), y - top + 1);
-            if (replace)
-            {
-                // Erase the old tail in default colors and undo any previous
-                // double-width rendition before painting the replacement.
-                set_style(out, current, {});
-                out += "\x1b#5\x1b[2K";
-            }
             if (rendition == LineRendition::DoubleWidth) out += "\x1b#6";
             if (rendition == LineRendition::DoubleHeightTop) out += "\x1b#3";
             if (rendition == LineRendition::DoubleHeightBottom) out += "\x1b#4";
@@ -285,7 +268,6 @@ namespace
         };
         for (auto y = top; y < bottom; ++y)
         {
-            if (patch && !std::exchange(patch->at(y - top).dirty, false)) continue;
             if (!pending || y != pos.y) paint(y);
         }
 
@@ -486,10 +468,8 @@ namespace
         til::size grid{};
         int top = 0;
         Changes changes;
-        CursorState cursor{};
         DisplayFrame frame{};
-        std::string modes;
-        std::string nextModes;
+        bool pending = false;
         std::string line;
         std::vector<HistoryRun> runs;
     };
@@ -543,7 +523,10 @@ namespace
     {
         history.buffer = nullptr;
         if (!reconsole::local)
+        {
+            history.pending = true;
             rc_history_gap();
+        }
     }
 
     // Negative indices denote lines leaving the main page for scrollback.
@@ -592,7 +575,10 @@ namespace
         if (reconsole::local)
             rc_display_line(index, text.data(), text.size(), wrapped, runs.data(), runs.size());
         else
+        {
+            history.pending = true;
             rc_history_line(text.data(), text.size(), wrapped, runs.data(), runs.size());
+        }
     }
 
     void scroll(const TextBuffer& buffer, int count) noexcept
@@ -607,13 +593,13 @@ namespace
         if (&screen.GetTextBuffer() != &buffer)
             return;
 
-        if (history.buffer == &buffer)
+        if (reconsole::local && history.buffer == &buffer)
         {
             auto& changes = history.changes;
             changes.first = (changes.first + count) % changes.rows.size();
             changes.scrolled = std::min(changes.scrolled + count, static_cast<int>(changes.rows.size()));
         }
-        else
+        else if (reconsole::local)
         {
             // A switch in the middle of an update also requires a frame if
             // the application switches back before the next safe point.
@@ -658,9 +644,11 @@ void reconsole::clearScrollback(const TextBuffer& buffer) noexcept
     if (&screen != &screen.GetMainBuffer() || &buffer != &screen.GetTextBuffer())
         return;
 
-    // ED 3 changes no visible cells. Force the next safe point to publish
-    // even if the cursor, grid and every row fingerprint are unchanged.
-    history.buffer = nullptr;
+    // ED 3 changes no visible cells but must publish a new boundary.
+    if (local)
+        history.buffer = nullptr;
+    else
+        history.pending = true;
     rc_clear_scrollback();
 }
 
@@ -680,35 +668,43 @@ void reconsole::scrollRows(const TextBuffer& buffer, int firstRow, int size, int
 void reconsole::record(Activity activity, uint8_t percent, bool closing) noexcept
 try
 {
+    if (!local && !history.pending)
+        return;
     const auto& console = Microsoft::Console::Interactivity::ServiceLocator::LocateGlobals().getConsoleInformation();
     if (WI_IsFlagClear(console.Flags, CONSOLE_INITIALIZED) || !console.HasActiveOutputBuffer() ||
         !console.GetActiveInputBuffer() || !atGround)
         return;
     const auto& screen = console.GetActiveOutputBuffer();
+    const auto incomplete = !atGround(screen.GetStateMachine()) || console.GetRenderSettings().GetRenderMode(
+        Microsoft::Console::Render::RenderSettings::Mode::SynchronizedOutput);
+    if (!local)
+    {
+        // The native console already owns the live grid. Encode it only
+        // on attachment, not on every write to a persistent console.
+        if (!incomplete)
+        {
+            history.pending = false;
+            rc_history_commit();
+        }
+        return;
+    }
+    if (!closing && defer_display(incomplete))
+        return;
     const auto page = screen.GetVtPageArea();
     const auto size = page.Dimensions();
     if (size.width <= 0 || size.height <= 0)
         return;
     if (history.grid != size)
     {
-        // Keep distinct committed resizes in order even while a frame is
-        // synchronized or the VT parser is waiting for a suffix.
-        if (!local && history.grid.height)
-            rc_history_resize(size.width, size.height);
         history.grid = size;
         history.buffer = nullptr;
     }
-    const auto incomplete = !atGround(screen.GetStateMachine()) || console.GetRenderSettings().GetRenderMode(
-        Microsoft::Console::Render::RenderSettings::Mode::SynchronizedOutput);
-    if (local ? (!closing && defer_display(incomplete)) : incomplete)
-        return;
 
     const auto& buffer = screen.GetTextBuffer();
     // TextBuffer seeds each instance's mutation counter 2^32 apart. This
     // detects even a replacement alt page allocated at the same address.
     const auto generation = buffer.GetLastMutationId() >> 32;
-    const auto checkpoint = !local && rc_history_checkpoint();
-    const auto reset = checkpoint || history.buffer != &buffer || history.generation != generation || history.top != page.Top();
+    const auto reset = history.buffer != &buffer || history.generation != generation || history.top != page.Top();
     auto& changes = history.changes;
     if (reset)
     {
@@ -720,58 +716,19 @@ try
     history.buffer = &buffer;
     history.generation = generation;
     history.top = page.Top();
-    if (local)
-    {
-        const auto frame = display_frame(console, screen, size, page.Top(), activity, percent);
-        if (!reset && !changed && frame == history.frame)
-            return;
-
-        for (auto i = 0; i < size.height; ++i)
-        {
-            capture_line(buffer.GetRowByOffset(page.Top() + i), i);
-            changes.at(i).dirty = false;
-        }
-        changes.scrolled = 0;
-        history.frame = frame;
-        rc_present(&frame);
-        nextFrame = GetTickCount64() + 8;
-        return;
-    }
-    const auto cursor = cursor_state(screen);
-    history.nextModes.clear();
-    append_modes(history.nextModes, console);
-    if (!reset && !changed && cursor == history.cursor && history.modes == history.nextModes)
+    const auto frame = display_frame(console, screen, size, page.Top(), activity, percent);
+    if (!reset && !changed && frame == history.frame)
         return;
 
-    std::string vt;
-    if (reset)
+    for (auto i = 0; i < size.height; ++i)
     {
-        vt = reconsole_snapshot();
+        capture_line(buffer.GetRowByOffset(page.Top() + i), i);
+        changes.at(i).dirty = false;
     }
-    else
-    {
-        append_page(vt, screen, buffer, size, &changes);
-        if (history.modes != history.nextModes)
-        {
-            // Restore the defaults assumed by append_modes, without RIS
-            // (which would also discard both pages).
-            vt += "\x1b[?5;2004;1;67;1004;1000;1002;1003;1005;1006l\x1b>\x1b[20l\x1b[?8h";
-            vt += history.nextModes;
-        }
-    }
-    history.cursor = cursor;
-    history.modes.swap(history.nextModes);
     changes.scrolled = 0;
-    rc_history_frame(vt.data(), vt.size(), size.width, size.height, checkpoint);
-
-    // Rotation is decided by the store after charging the completed delta,
-    // including any lines or resizes that preceded it in this update.
-    if (!checkpoint && rc_history_checkpoint())
-    {
-        if (!reset)
-            vt = reconsole_snapshot();
-        rc_history_frame(vt.data(), vt.size(), size.width, size.height, true);
-    }
+    history.frame = frame;
+    rc_present(&frame);
+    nextFrame = GetTickCount64() + 8;
 }
 catch (...)
 {
